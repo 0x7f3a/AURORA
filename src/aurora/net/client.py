@@ -22,7 +22,6 @@ makes the boundary auditable. It is a deliberate trade, recorded in
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import ssl
 import time
 from dataclasses import dataclass
@@ -32,7 +31,7 @@ import httpx
 
 from aurora.config.models import NetworkLimits, RunLimits
 from aurora.errors import ConfigError, UrlError, UsageError
-from aurora.net.addresses import evaluate_address
+from aurora.net.addressing import resolve_and_validate
 from aurora.net.budget import RateLimiter, RequestBudget
 from aurora.net.errors import (
     AddressNotAllowed,
@@ -45,6 +44,7 @@ from aurora.net.errors import (
 )
 from aurora.net.pinning import build_pinned_target
 from aurora.net.resolver import Resolver, SystemResolver
+from aurora.net.result import FetchResult
 from aurora.scope.policy import ScopeDecision, ScopePolicy
 from aurora.scope.urls import NormalizedURL, normalize_url
 
@@ -72,21 +72,6 @@ def _load_verify(verify: bool | str | ssl.SSLContext) -> bool | ssl.SSLContext:
                 hint="check the configured CA file path",
             ) from exc
     return verify
-
-
-@dataclass(frozen=True, slots=True)
-class FetchResult:
-    """A completed, in-scope response."""
-
-    requested_url: str
-    final_url: str
-    status_code: int
-    headers: Mapping[str, str]
-    raw_headers: tuple[tuple[str, str], ...]
-    body: bytes
-    redirect_chain: tuple[str, ...]
-    address: str
-    elapsed_seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,25 +208,11 @@ class AuroraClient:
         )
 
     async def _validated_address(self, url: NormalizedURL, decision: ScopeDecision) -> str:
-        # An address literal needs no resolution; it still goes through the
-        # address policy below, so loopback/RFC1918 rules still apply.
-        try:
-            literal = str(ipaddress.ip_address(url.host))
-        except ValueError:
-            literal = ""
-        addresses = (literal,) if literal else await self._resolver.resolve(url.host, url.port)
-        if not addresses:
-            raise AddressNotAllowed(f"{url.host} resolved to no addresses")
-
-        reasons: list[str] = []
-        for candidate in addresses:
-            verdict = evaluate_address(candidate, allow_private=decision.allow_private)
-            if verdict.allowed:
-                return candidate
-            reasons.append(verdict.reason)
-
-        raise AddressNotAllowed(
-            f"{url.host} did not resolve to an authorised address: " + "; ".join(reasons)
+        return await resolve_and_validate(
+            host=url.host,
+            port=url.port,
+            resolver=self._resolver,
+            allow_private=decision.allow_private,
         )
 
     async def _send(self, url: NormalizedURL, address: str, method: str) -> _Hop:

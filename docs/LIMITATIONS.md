@@ -47,19 +47,44 @@ unexecuted.
 - Pinned HTTPX transport: manual redirect chains, `Host` and TLS SNI preserved,
   request/wall-clock budgets, rate limiting, concurrency limit, connect/read and
   total timeouts, streamed body cap, header cap, cancellation.
-- 287 automated tests on Linux (242 unit, 37 integration, 8 cross-platform).
+- Standard-library transport used when HTTPX is absent: same URL
+  canonicalisation, scope decision, single resolution, address policy, budget,
+  rate limit, body/header caps and manual redirects; one connection per hop
+  with `Connection: close`, TLS SNI and certificate verification against the
+  logical hostname. Tested on Linux over HTTP and TLS against the same fixtures
+  as the HTTPX path.
+- Discovery: bounded same-origin crawl (page cap, scope re-checked per candidate
+  URL, redirects resolved by the transport) with standard-library HTML
+  extraction of links, forms and comments.
+- Baseline checks: missing CSP/HSTS/X-Content-Type-Options/Referrer-Policy/
+  Permissions-Policy and framing, cookie Secure/HttpOnly/SameSite, banner
+  disclosure, sensitive HTML comments, directory listing, plaintext HTTP,
+  password forms (HTTP, GET, missing token, autocomplete, cross-origin action),
+  reflected parameter, database error from a single quote, a fixed list of
+  exposed paths, and `robots.txt` disclosure.
+- Reporting: Markdown and plain-text writer with severity, confidence and
+  verification per finding, plus coverage, errors, skipped URLs and limitations.
+- CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
+  `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
+  crawls, runs the checks, writes the report).
+- 377 automated tests on Linux (311 unit, 56 integration, 10 cross-platform).
 
 ## 3. Not implemented
 
-- **Discovery and checks.** No crawling, no assessment modules, no observations.
-- **Verification and findings engine.** Findings table exists; nothing writes to
-  it and no severity/confidence logic exists.
-- **Reporting.** No JSON/Markdown/terminal report generator.
+- **Verification engine.** A reflected payload or a database error is reported
+  as `POTENTIAL`; nothing replays an exploit to prove impact, and no
+  observations, findings or evidence rows are written to SQLite yet — the only
+  artefact of a scan is the report file.
+- **Discovery depth.** Links and iframe sources on the starting origin only, at
+  the page cap; no JavaScript execution, no sitemap, no directory wordlist, and
+  `robots.txt` entries are reported rather than crawled.
+- **Reporting.** Markdown and plain text only; no HTML or JSON output and no
+  report storage keyed to an assessment.
 - **Native C component.** No `CMakeLists.txt`, no C source, no loader.
   `aurora version` correctly reports `libaurora.so (not built)`.
-- **Assessment lifecycle.** No `assess` command, no run orchestration; scope is
-  configured in `config.json`, not yet persisted per assessment in
-  `scope_targets`.
+- **Assessment lifecycle.** No `assess` command; `scan` runs without creating an
+  assessment row, so scope stays configured globally in `config.json` rather
+  than persisted per assessment in `scope_targets`.
 - **Request methods beyond `GET`/`HEAD`.** No bodies, forms, cookies or
   authentication flows.
 - **Log rotation.** Single log file per workspace; Python's
@@ -85,7 +110,7 @@ unexecuted.
 ## 5. Testing gaps
 
 **Which tests skipped where.** On Linux (`os.name != "nt"`, `127.0.0.2`
-bindable) the suite reports `287 passed`, `0 skipped`. Exactly three tests can
+bindable) the suite reports `377 passed`, `0 skipped`. Exactly three tests can
 skip on other platforms, for stated reasons:
 
 | Test | Skips when | Reason |

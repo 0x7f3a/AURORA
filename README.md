@@ -9,10 +9,12 @@ was actually executed, skipped, or not implemented.
 
 > AURORA is under active development. Delivered so far: the Python foundation
 > (workspace, configuration, platform detection, SQLite schema, redacting
-> logging, CLI) and the bounded network layer (scope engine, address policy,
-> pinned HTTP transport with manual redirects, budgets, timeouts, cancellation).
-> Discovery, assessment modules, verification and reporting are **not
-> implemented yet**, and no native component exists.
+> logging, CLI), the bounded network layer (scope engine, address policy,
+> pinned HTTP transport with manual redirects, budgets, timeouts, cancellation),
+> a baseline scanner (`aurora scan`: discovery + checks + Markdown/text report),
+> and a standard-library transport used when HTTPX is absent. Exploit
+> verification, authenticated scanning and the native component are **not
+> implemented yet**.
 
 ## Status
 
@@ -30,8 +32,13 @@ was actually executed, skipped, or not implemented.
 | Pinned HTTP transport, manual redirects, Host/SNI preservation | IMPLEMENTED AND TESTED on Linux against local fixtures, and on Windows CI |
 | Budgets: requests, wall clock, rate, concurrency, size, timeouts, cancellation | IMPLEMENTED AND TESTED |
 | URL targets and `aurora scope check` / `aurora scope add` | IMPLEMENTED AND TESTED (Linux, and Windows CI) |
+| Standard-library transport fallback (no HTTPX needed) | IMPLEMENTED AND TESTED on Linux |
+| Discovery: bounded same-origin crawl, stdlib HTML parser | IMPLEMENTED AND TESTED on Linux |
+| Baseline checks: headers, cookies, disclosure, forms, reflection, SQL errors, exposed paths | IMPLEMENTED AND TESTED on Linux |
+| Report writer: Markdown and plain text | IMPLEMENTED AND TESTED on Linux |
+| `aurora scan` (discovery → checks → report) | IMPLEMENTED AND TESTED (Linux, and Windows CI) |
+| Exploit verification, authenticated scanning, POST requests | NOT IMPLEMENTED |
 | Native C component | NOT IMPLEMENTED (Phase 5; responsibility defined in `docs/ARCHITECTURE.md`) |
-| Discovery, assessment modules, verification, reporting | NOT IMPLEMENTED (Phases 6–7) |
 
 The precise evidence behind this table is in
 [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
@@ -40,6 +47,8 @@ The precise evidence behind this table is in
 
 - Python 3.11 or newer
 - Windows 10/11 x86_64, or Linux x86_64 (Ubuntu, Debian, Kali)
+- No third-party package is required to run the CLI, including `scan`: HTTPX is
+  used when installed and a standard-library transport takes over when it is not
 - No native toolchain is required yet; CMake and a C compiler become necessary
   only for the Phase 5 native component.
 
@@ -54,10 +63,9 @@ python3 run.py scope check https://lab.test/app/admin --home ./lab
 
 `run.py` in the repository root puts `src/` on the import path and runs the
 CLI directly. Python 3.11+ is the only requirement: no virtual environment, no
-`pip install`, and no third-party package for any command that exists today.
-(`pytest` is needed only to run the test suite, and `httpx` only for the
-network layer the tests exercise.) On Windows the interpreter is usually named
-`python`, so use `python run.py version`.
+`pip install`, and no third-party package for any command — `scan` included.
+(`pytest` is needed only to run the test suite.) On Windows the interpreter is
+usually named `python`, so use `python run.py version`.
 
 The rest of this section describes installing the package, which additionally
 gives you the `aurora` command.
@@ -99,6 +107,7 @@ aurora init [--force]        create the workspace (config + SQLite schema)
 aurora version               show build, platform, workspace and schema state
 aurora scope check URL       explain whether a URL is inside the configured scope
 aurora scope add URL         add a URL target (scheme, host, port, path) to the scope
+aurora scan [URL]            crawl a target, run the checks, write a report
 ```
 
 Global options: `--home PATH`, `--config PATH`, `--no-color`, `--ascii`,
@@ -117,6 +126,59 @@ aurora scope add https://lab.test/app             # include this origin and /app
 aurora scope add '!https://lab.test/app/logout'   # '!' prefix marks an exclusion
 aurora scope add http://127.0.0.1:8080/ --allow-private
 ```
+
+## Scan a target
+
+```bash
+python3 run.py scan https://lab.test/
+```
+
+With no URL argument `scan` prompts for the target. It refuses to touch anything
+outside the scope in `config.json`: if the target is not covered, it says so and
+offers to add the origin (and, for a local lab, to permit loopback addresses).
+Then it crawls that origin, runs the baseline checks and writes
+`<home>/reports/scan-<host>-<timestamp>.md` and the same report as `.txt`.
+
+Sample output:
+
+```text
+scope       include http://127.0.0.1:8080/
+transport   stdlib
+mode        passive + active probes
+
+pages       4
+requests    25
+findings    6 (high 2, medium 2, low 1, info 1)
+  HIGH    exposure.git-config              http://127.0.0.1:8080/.git/config
+  HIGH    sqli.error-based                 http://127.0.0.1:8080/item?id=1%27
+  MEDIUM  xss.reflected                    http://127.0.0.1:8080/search?q=...
+  MEDIUM  cookies.httponly                 http://127.0.0.1:8080/
+  LOW     headers.content-security-policy  http://127.0.0.1:8080/
+  INFO    disclosure.server                http://127.0.0.1:8080/
+report      ./lab/reports/scan-127.0.0.1-20261128-104501.md
+```
+
+Options: `--report PATH` (a `.md`/`.txt` file or a directory), `--format
+{md,txt,both}`, `--max-pages N`, `--max-active-requests N`, `--passive-only`,
+`--allow-private`, `--yes` (add an out-of-scope target without asking).
+
+What the checks cover:
+
+| Group | Checks |
+|---|---|
+| Transport | plaintext HTTP |
+| Headers | CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, framing |
+| Cookies | Secure, HttpOnly, SameSite |
+| Disclosure | `Server` / `X-Powered-By` banners, sensitive HTML comments, directory listing, `robots.txt` |
+| Forms | password over HTTP, password in a query string, missing anti-CSRF token, autocomplete, cross-origin action |
+| Input | reflected parameter (marker with quotes and tags), database error from a single quote |
+| Exposure | `.git/config`, `.env`, `WEB-INF/web.xml`, `server-status`, `server-info`, `phpinfo.php`, `backup.sql`, `backup.zip`, `config.php.bak`, `web.config`, `.htaccess`, `docker-compose.yml`, `Dockerfile`, `.DS_Store` |
+
+Only `GET` is sent. Nothing is exploited: no form is submitted, no session is
+used, and a reflected payload or a database error is reported as `POTENTIAL`
+because execution was not verified. Findings that describe a host as a whole
+(missing headers, cookie flags, banners) are reported once per origin, not once
+per page.
 
 `scope add` parses the URL once and stores the explicit rule, so the config
 stays readable and diffable:

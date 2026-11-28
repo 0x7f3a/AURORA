@@ -11,6 +11,7 @@ given.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -20,15 +21,19 @@ from aurora import BUILD, DISPLAY_VERSION, OPERATOR, PROGRAM_NAME
 from aurora.cli.banner import BannerContext, render_banner
 from aurora.cli.console import CliConsole
 from aurora.config.loader import config_path, default_config, load_config, write_config
-from aurora.errors import AuroraError, ConfigError, StorageError
+from aurora.errors import AuroraError, ConfigError, StorageError, UsageError
 from aurora.exit_codes import ExitCode
 from aurora.observability.logging import LOG_LEVELS, configure_logging
 from aurora.paths import AppPaths
 from aurora.platform.detect import PlatformInfo
 from aurora.platform.terminal import TerminalInfo
 from aurora.scope.models import ScopeRule, ScopeSettings
+from aurora.assessment.models import ORDERED_SEVERITIES, count_by_severity
+from aurora.assessment.runner import ScanOptions, run_scan, with_request_count
+from aurora.net.factory import create_client, transport_name
+from aurora.reporting.report import ReportContext, write_reports
 from aurora.scope.policy import ScopePolicy
-from aurora.scope.urls import normalize_url
+from aurora.scope.urls import NormalizedURL, normalize_path_prefix, normalize_url
 from aurora.storage.database import Database
 
 __all__ = ["build_parser", "entrypoint", "main"]
@@ -45,6 +50,8 @@ examples:
                                explain whether a URL is inside the configured scope
   aurora scope add https://lab.test/app
                                add a URL target to the configured scope
+  aurora scan https://lab.test/app
+                               crawl the target, run the checks, write a report
 
 AURORA is for systems you own or are explicitly authorised to assess.
 """
@@ -164,6 +171,62 @@ def _build_parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         "--allow-private",
         action="store_true",
         help="permit loopback and private addresses for this target only",
+    )
+
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="scan a target and write a report",
+        description=(
+            "Crawl the target, run the baseline checks and write a report. The target "
+            "must be inside the configured scope; when it is not, scan offers to add "
+            "it. Only GET requests are sent and nothing is exploited."
+        ),
+    )
+    _add_common_flags(scan_parser, suppressed=True)
+    scan_parser.add_argument(
+        "url",
+        nargs="?",
+        help="target URL (prompted for when omitted)",
+    )
+    scan_parser.add_argument(
+        "--report",
+        metavar="PATH",
+        help="report file (.md/.txt) or directory (default: <home>/reports)",
+    )
+    scan_parser.add_argument(
+        "--format",
+        choices=("md", "txt", "both"),
+        default="both",
+        help="report format (default: both)",
+    )
+    scan_parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=20,
+        metavar="N",
+        help="crawl at most N pages (default: 20)",
+    )
+    scan_parser.add_argument(
+        "--max-active-requests",
+        type=int,
+        default=60,
+        metavar="N",
+        help="cap the active probe requests (default: 60)",
+    )
+    scan_parser.add_argument(
+        "--passive-only",
+        action="store_true",
+        help="skip the active probes",
+    )
+    scan_parser.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="when adding an out-of-scope target, permit loopback/private addresses",
+    )
+    scan_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="add an out-of-scope target without asking",
     )
 
     return parser, scope_parser
@@ -344,6 +407,222 @@ def _cmd_scope_add(
     return int(ExitCode.OK)
 
 
+def _interactive() -> bool:
+    """Whether a human is present to answer a prompt."""
+
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, ValueError):  # pragma: no cover - closed stdin
+        return False
+
+
+def _ask(prompt: str) -> str:
+    return input(prompt)
+
+
+def _scan_prefix(target: NormalizedURL) -> str:
+    """Path prefix to authorise for a scan target.
+
+    A target names an application, so its directory is the unit that gets
+    authorised: ``https://lab.test`` and ``https://lab.test/app`` both authorise
+    ``/``, while ``https://lab.test/shop/`` authorises ``/shop/`` only.
+    """
+
+    path = target.path
+    if path.endswith("/"):
+        return normalize_path_prefix(path)
+    parent = path.rsplit("/", 1)[0]
+    return normalize_path_prefix(parent + "/" if parent else "/")
+
+
+def _scan_target(args: argparse.Namespace, console: CliConsole) -> NormalizedURL:
+    """Take the target from the command line, or prompt for it."""
+
+    raw = getattr(args, "url", None)
+    if not raw:
+        if not _interactive():
+            raise UsageError(
+                "scan needs a target URL when there is no terminal to prompt on",
+                hint="python3 run.py scan https://lab.test/",
+            )
+        console.out("")
+        console.out("TARGET")
+        console.out("  Only scan systems you own or are explicitly authorised to test.")
+        raw = _ask("  URL (https:// is assumed when no scheme is given): ").strip()
+        if not raw:
+            raise UsageError("no target was entered")
+
+    text = raw.strip()
+    if "://" not in text:
+        text = "https://" + text
+    return normalize_url(text)
+
+
+def _authorise_target(
+    target: NormalizedURL,
+    config,  # noqa: ANN001 - AuroraConfig, kept unannotated to avoid a cycle
+    configuration: Path,
+    args: argparse.Namespace,
+    console: CliConsole,
+    reason: str,
+):
+    """Ask to add an out-of-scope target, then return the reloaded config and rule."""
+
+    prefix = _scan_prefix(target)
+    if not getattr(args, "yes", False):
+        if not _interactive():
+            raise ConfigError(
+                f"{target.to_url()} is not in scope: {reason}",
+                hint=f"add it first: aurora scope add {target.to_url()}",
+            )
+        answer = _ask(
+            f"{target.to_url()} is not in scope ({reason}). "
+            f"add {target.scheme}://{target.host_header}{prefix} to scope? [y/N] "
+        )
+        if answer.strip().lower() not in {"y", "yes"}:
+            raise ConfigError(
+                "the target is not in scope",
+                hint=f"add it first: aurora scope add {target.to_url()}",
+            )
+
+    allow_private = bool(getattr(args, "allow_private", False))
+    if not allow_private and _interactive():
+        answer = _ask("  allow loopback/private addresses for this target? [y/N] ")
+        allow_private = answer.strip().lower() in {"y", "yes"}
+
+    rule = ScopeRule(
+        kind="include",
+        scheme=target.scheme,
+        host=target.host,
+        port=target.port,
+        path_prefix=prefix,
+        allow_private=allow_private,
+    )
+    targets = tuple(config.scope.targets)
+    if rule not in targets:
+        write_config(
+            config.model_copy(update={"scope": ScopeSettings(targets=targets + (rule,))}),
+            configuration,
+        )
+        config = load_config(configuration)
+        console.out(f"scope       added {rule.describe()}")
+    return config, rule.describe()
+
+
+def _report_destination(
+    args: argparse.Namespace,
+    paths: AppPaths,
+) -> tuple[tuple[str, ...], Path, str | None]:
+    """Resolve --report/--format into (formats, directory, file stem)."""
+
+    requested_format = getattr(args, "format", "both") or "both"
+    formats = ("md", "txt") if requested_format == "both" else (requested_format,)
+
+    requested = getattr(args, "report", None)
+    if not requested:
+        return formats, paths.reports_dir, None
+
+    path = Path(requested).expanduser()
+    suffix = path.suffix.lower().lstrip(".")
+    if suffix in {"md", "txt"}:
+        if requested_format != "both" and requested_format != suffix:
+            raise UsageError("--format and the --report file suffix disagree")
+        return (suffix,), path.parent, path.stem
+    return formats, path, None
+
+
+def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) -> int:
+    configuration = config_path(paths, getattr(args, "config", None))
+    config = load_config(configuration)
+
+    max_pages = int(getattr(args, "max_pages", 20))
+    max_active = int(getattr(args, "max_active_requests", 60))
+    if max_pages < 1:
+        raise UsageError("--max-pages must be at least 1")
+    if max_active < 0:
+        raise UsageError("--max-active-requests must not be negative")
+
+    target = _scan_target(args, console)
+    policy = ScopePolicy.from_settings(config.scope)
+    decision = policy.evaluate(target)
+    if decision.allowed:
+        rule_text = decision.rule.describe() if decision.rule is not None else "custom policy"
+    else:
+        config, rule_text = _authorise_target(
+            target, config, configuration, args, console, decision.reason
+        )
+        policy = ScopePolicy.from_settings(config.scope)
+
+    paths.ensure_layout()
+    options = ScanOptions(
+        max_pages=max_pages,
+        max_active_requests=max_active,
+        active=not bool(getattr(args, "passive_only", False)),
+    )
+
+    console.out("")
+    console.out(f"target      {target.to_url()}")
+    console.out(f"scope       {rule_text}")
+    console.out(f"transport   {transport_name()}")
+    console.out(
+        f"mode        {'passive only' if not options.active else 'passive + active probes'}"
+    )
+    console.out("")
+
+    async def _run():  # noqa: ANN202 - local coroutine holding the client
+        async with create_client(
+            policy=policy,
+            network_limits=config.network,
+            run_limits=config.run,
+            user_agent=config.user_agent,
+        ) as client:
+            result = await run_scan(
+                client, policy, target, options=options, on_event=console.out
+            )
+            return with_request_count(result, client.requests_made)
+
+    result = asyncio.run(_run())
+
+    formats, directory, stem = _report_destination(args, paths)
+    try:
+        written = write_reports(
+            result,
+            directory,
+            ReportContext(operator=config.operator),
+            formats=formats,
+            stem=stem,
+        )
+    except OSError as exc:
+        raise StorageError(f"cannot write the report: {exc}") from exc
+
+    counts = count_by_severity(result.findings)
+    summary = ", ".join(
+        f"{severity.value} {counts[severity]}"
+        for severity in ORDERED_SEVERITIES
+        if counts[severity]
+    )
+    console.out("")
+    console.out(f"pages       {len(result.pages)}")
+    console.out(f"requests    {result.requests_made}")
+    console.out(
+        f"findings    {len(result.findings)}" + (f" ({summary})" if summary else "")
+    )
+    for finding in result.findings:
+        console.out(
+            f"  {finding.severity.value.upper():<8}{finding.check_id:<32} {finding.url}"
+        )
+    console.out("")
+    for path in written:
+        console.out(f"report      {path}")
+
+    if not result.pages:
+        console.err(
+            "error: the target did not return a usable page; see the report's coverage section"
+        )
+        return int(ExitCode.NETWORK)
+    return int(ExitCode.OK)
+
+
 def _cmd_scope(
     args: argparse.Namespace,
     paths: AppPaths,
@@ -399,6 +678,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_init(args, paths, console, terminal)
         if args.command == "scope":
             return _cmd_scope(args, paths, console, scope_parser)
+        if args.command == "scan":
+            return _cmd_scan(args, paths, console)
         return _cmd_default(parser, console, terminal)
     except AuroraError as exc:
         console.err(f"error: {exc}")

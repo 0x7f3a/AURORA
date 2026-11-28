@@ -1,4 +1,11 @@
-"""Bounded, scope-enforcing HTTP transport built on HTTPX."""
+"""Bounded, scope-enforcing HTTP transport.
+
+Two implementations share one policy: :class:`aurora.net.client.AuroraClient`
+(HTTPX) and :class:`aurora.net.stdlib_client.StdlibClient` (standard library
+only, used when HTTPX is not installed). ``AuroraClient`` is imported
+defensively so that importing this package — which happens for every scan —
+never requires HTTPX.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +16,6 @@ from aurora.net.addresses import (
     evaluate_address,
 )
 from aurora.net.budget import RateLimiter, RequestBudget
-from aurora.net.client import AuroraClient, FetchResult
 from aurora.net.errors import (
     AddressNotAllowed,
     BudgetExhausted,
@@ -24,6 +30,13 @@ from aurora.net.errors import (
 )
 from aurora.net.pinning import PinnedTarget, build_pinned_target
 from aurora.net.resolver import Resolver, SystemResolver
+from aurora.net.result import FetchResult
+from aurora.net.stdlib_client import StdlibClient
+
+try:  # pragma: no cover - depends on whether httpx is installed
+    from aurora.net.client import AuroraClient
+except ImportError:  # httpx is optional at runtime; the stdlib client covers it
+    AuroraClient = None  # type: ignore[assignment,misc]
 
 __all__ = [
     "AddressClass",
@@ -42,6 +55,7 @@ __all__ = [
     "Resolver",
     "ResponseTooLarge",
     "ScopeViolation",
+    "StdlibClient",
     "SystemResolver",
     "TooManyRedirects",
     "TransportError",
