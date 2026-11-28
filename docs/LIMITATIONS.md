@@ -14,7 +14,7 @@ Last updated: Phase 4 plus URL targets, active validation, finding quality
 | Claim | Status |
 |---|---|
 | Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 425 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (400 tests at PR #6), CLI smoke test | **TESTED in CI** (PR #6; 336 tests on PR #3 before the validation suite existed). The finding-quality pass has **not** been run on Windows CI yet. |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (425 tests), CLI smoke test | **TESTED in CI** (PR #7; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
