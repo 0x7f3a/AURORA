@@ -8,6 +8,7 @@ from aurora.assessment import checks
 from aurora.discovery.crawler import Page
 from aurora.discovery.html import parse_html
 from aurora.net.client import FetchResult
+from aurora.net.errors import ScopeViolation
 from aurora.scope.urls import normalize_url
 
 
@@ -250,3 +251,78 @@ def test_robots_disclosure_lists_the_entries():
     assert finding.check_id == "disclosure.robots"
     assert "/admin" in finding.evidence
     assert errors == []
+
+
+class RefusingFetcher(FakeFetcher):
+    """Answers any request by refusing an out-of-scope redirect hop."""
+
+    def __init__(self, message: str):
+        super().__init__()
+        self.message = message
+
+    async def fetch(self, url: str, *, method: str = "GET") -> FetchResult:
+        self.requested.append(url)
+        raise ScopeViolation(self.message)
+
+
+def test_parameter_kind_selects_the_probe_that_fits_the_name():
+    assert checks.parameter_kind("file", "readme.txt") == "path"
+    assert checks.parameter_kind("next", "/home") == "redirect"
+    assert checks.parameter_kind("redirect_uri", "") == "redirect"
+    assert checks.parameter_kind("q", "hello") == "generic"
+    assert checks.parameter_kind("template", "./views/home") == "path"
+
+
+def test_path_traversal_reports_a_known_file_as_confirmed():
+    url = normalize_url("https://lab.test/download?file=readme.txt")
+    payload = "../../../../../../etc/passwd"
+    probe_url = checks.with_parameter(url, 0, payload, safe="/").to_url()
+    fetcher = FakeFetcher({probe_url: (200, b"root:x:0:0:root:/root:/bin/bash\n")})
+
+    finding = run(checks.probe_path_traversal(fetcher, url, 0, "file", "readme"))
+    assert finding is not None
+    assert finding.check_id == "lfi.path-traversal"
+    assert finding.severity.value == "high"
+    assert finding.verification == "CONFIRMED"
+    assert finding.records[0].status_code == 200
+    assert "root:x:0:0:" in finding.evidence
+
+
+def test_traversal_marker_already_in_the_baseline_is_not_a_finding():
+    url = normalize_url("https://lab.test/download?file=readme.txt")
+    payload = "../../../../../../etc/passwd"
+    probe_url = checks.with_parameter(url, 0, payload, safe="/").to_url()
+    fetcher = FakeFetcher({probe_url: (200, b"root:x:0:0:root:/root:/bin/bash\n")})
+
+    assert run(
+        checks.probe_path_traversal(fetcher, url, 0, "file", "root:x:0:0:")
+    ) is None
+
+
+def test_open_redirect_is_confirmed_when_the_transport_refuses_the_hop():
+    url = normalize_url("https://lab.test/go?next=/home")
+    payload = "//aurora-7f3a.invalid/"
+    probe_url = checks.with_parameter(url, 0, payload, safe="/").to_url()
+    fetcher = RefusingFetcher("http://aurora-7f3a.invalid/ is out of scope: host not allowed")
+
+    finding = run(checks.probe_open_redirect(fetcher, url, 0, "next"))
+    assert finding is not None
+    assert finding.check_id == "open-redirect.parameter"
+    assert finding.verification == "CONFIRMED"
+    assert "aurora-7f3a.invalid" in finding.evidence
+
+
+def test_a_refusal_about_another_host_is_not_an_open_redirect():
+    url = normalize_url("https://lab.test/go?next=/home")
+    fetcher = RefusingFetcher("http://other.test/ is out of scope: host not allowed")
+
+    assert run(checks.probe_open_redirect(fetcher, url, 0, "next")) is None
+
+
+def test_an_in_scope_redirect_is_not_a_finding():
+    url = normalize_url("https://lab.test/go?next=/home")
+    payload = "//aurora-7f3a.invalid/"
+    probe_url = checks.with_parameter(url, 0, payload, safe="/").to_url()
+    fetcher = FakeFetcher({probe_url: (200, b"<html>home</html>")})
+
+    assert run(checks.probe_open_redirect(fetcher, url, 0, "next")) is None

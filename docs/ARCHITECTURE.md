@@ -1,7 +1,8 @@
 # AURORA Architecture
 
 Version: `0.1.0-dev`
-Status: milestone 1 — Python foundation implemented; assessment engines planned.
+Status: milestone 2 — discovery, passive checks, active validation and reporting
+implemented; persistence and deeper verification planned.
 
 This document describes the architecture AURORA is being built against, marks
 what exists today, and records the trade-offs behind the important decisions.
@@ -81,11 +82,10 @@ the reporting layer be exercised without a network.
 | `aurora.scope` | URL canonicalisation, scope rules, include/exclude decisions | Implemented |
 | `aurora.net` | Address policy, resolver, pinning, budgets, redirect-enforcing HTTPX client | Implemented |
 | `aurora.native` | Safe loading and ABI validation of the C component | Planned (Phase 5) |
-| `aurora.discovery` | Bounded asset discovery and attack-surface inventory | Planned (Phase 6) |
-| `aurora.checks` | Individual checks that emit observations | Planned (Phase 6) |
-| `aurora.verification` | Evidence evaluation, severity and confidence assignment | Planned (Phase 7) |
-| `aurora.findings` | Finding model and identifiers | Planned (Phase 7) |
-| `aurora.reporting` | JSON, Markdown and terminal reports | Planned (Phase 7) |
+| `aurora.discovery` | Bounded same-origin crawl, standard-library HTML extraction | Implemented |
+| `aurora.assessment` | Passive checks, active validation probes, the run loop, findings | Implemented |
+| `aurora.verification` | CVSS v3.1 base vectors and scores from a rule table | Implemented |
+| `aurora.reporting` | Markdown, plain-text and JSON reports | Implemented |
 
 No package is created before it has a responsibility and a testable interface.
 Empty placeholder modules are deliberately absent.

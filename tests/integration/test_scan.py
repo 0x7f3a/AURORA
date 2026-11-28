@@ -7,6 +7,8 @@ after real requests were sent, not about mocked return values.
 
 from __future__ import annotations
 
+import json
+
 import aurora.cli.main as cli_main
 from aurora.cli.main import main
 from aurora.config.loader import load_config, write_config
@@ -77,10 +79,14 @@ def test_scan_reports_the_flaws_it_found_and_writes_both_formats(tmp_path, capsy
             "exposure.git-config",
             "exposure.env",
             "disclosure.robots",
+            "lfi.path-traversal",
+            "open-redirect.parameter",
         ):
             assert check_id in markdown, check_id
 
         assert "AURORA assessment report" in markdown
+        assert "**CVSS:**" in markdown
+        assert "Confirmed findings" in markdown
         assert "FINDINGS" in text
         assert str(reports[".md"]) in output
 
@@ -192,3 +198,42 @@ def test_scan_without_a_target_and_without_a_terminal_is_a_usage_error(tmp_path,
     capsys.readouterr()
     assert main(["scan", "--home", str(workspace)]) == 2
     assert "target URL" in capsys.readouterr().err
+
+
+def test_json_report_is_machine_readable_and_carries_scores(tmp_path, capsys):
+    with ScanApp() as app:
+        workspace = _workspace(tmp_path)
+        capsys.readouterr()
+        destination = tmp_path / "out" / "lab.json"
+
+        assert main(
+            [
+                "scan",
+                app.url("/"),
+                "--home",
+                str(workspace),
+                "--yes",
+                "--allow-private",
+                "--report",
+                str(destination),
+            ]
+        ) == 0
+        capsys.readouterr()
+
+        payload = json.loads(destination.read_text(encoding="utf-8"))
+        assert payload["schema"] == "aurora.report/1"
+        assert payload["target"].startswith("http://")
+        assert payload["summary"]["total"] == len(payload["findings"])
+
+        ids = {finding["check_id"] for finding in payload["findings"]}
+        assert {"lfi.path-traversal", "open-redirect.parameter"} <= ids
+        assert all(finding["cvss"]["vector"] for finding in payload["findings"])
+
+        traversal = next(
+            finding
+            for finding in payload["findings"]
+            if finding["check_id"] == "lfi.path-traversal"
+        )
+        assert traversal["verification"] == "CONFIRMED"
+        assert traversal["cvss"]["score"] == 7.5
+        assert traversal["evidence"]["requests"][0]["status_code"] == 200

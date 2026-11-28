@@ -1,39 +1,53 @@
 """Report rendering.
 
-Two formats, one data model. Markdown is for reading and sharing; plain text is
-for a terminal, a ticket or an email that mangles markup.
+Three formats, one data model. Markdown is for reading and sharing, plain text
+is for a terminal, a ticket or an email that mangles markup, and JSON is for a
+pipeline that wants to re-score or diff results.
 
 Nothing here makes a request or reads the database: a report is a pure function
 of a :class:`aurora.assessment.models.ScanResult`, so it can be re-rendered
 later without touching the target again.
 
-Evidence is reproduced as captured, except cookie evidence, which the checks
-already reduce to the cookie name and flags — a report must never contain a
-session token.
+Findings are grouped by verification state before severity, because "we proved
+this" and "this looks likely" are different claims and a reader must not have to
+infer which is which from a severity colour. Evidence is reproduced as captured,
+except cookie evidence, which the checks already reduce to the cookie name and
+flags — a report must never contain a session token.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from aurora import DISPLAY_VERSION
 from aurora.assessment.models import (
     ORDERED_SEVERITIES,
+    ORDERED_VERIFICATIONS,
     Finding,
     ScanResult,
     count_by_severity,
+    count_by_verification,
 )
 
-__all__ = ["ReportContext", "render_markdown", "render_text", "write_reports"]
+__all__ = [
+    "ReportContext",
+    "render_json",
+    "render_markdown",
+    "render_text",
+    "write_reports",
+]
 
 _LIMITATIONS = (
     "Only GET requests are sent. No form is submitted, no authentication is "
     "performed and no JavaScript is executed, so findings that need a session or "
     "client-side rendering are out of reach.",
-    "Reflected-input and database-error findings are reported as POTENTIAL: the "
-    "response changed in a way that indicates the flaw, but no payload was "
-    "weaponised and no data was extracted.",
+    "Validation confirms the effect it probes and nothing further: a traversal "
+    "finding reproduces the read of one well-known file, an error-based SQL "
+    "injection finding reproduces a database error, an open redirect finding "
+    "reproduces the Location the application issued. No data is extracted and no "
+    "exploit chain is completed.",
     "Missing-header findings are hardening observations, not exploitable defects "
     "on their own; severity stays low or informational for that reason.",
     "Coverage is bounded by the page and request caps of the run, by the scope "
@@ -58,6 +72,53 @@ def _severity_summary(result: ScanResult) -> list[tuple[str, int]]:
     return [(severity.value.upper(), counts[severity]) for severity in ORDERED_SEVERITIES]
 
 
+def _verification_summary(result: ScanResult) -> list[tuple[str, int]]:
+    counts = count_by_verification(result.findings)
+    return [(state, counts[state]) for state in ORDERED_VERIFICATIONS]
+
+
+def _groups(result: ScanResult) -> list[tuple[str, list[Finding]]]:
+    confirmed = [item for item in result.findings if item.verification == "CONFIRMED"]
+    remaining = [item for item in result.findings if item.verification != "CONFIRMED"]
+    return [("Confirmed findings", confirmed), ("Potential findings", remaining)]
+
+
+def _mode(result: ScanResult) -> str:
+    return "passive only" if result.passive_only else "passive + active validation"
+
+
+def _finding_markdown(index: int, finding: Finding) -> list[str]:
+    score = (
+        f"{finding.cvss_score:.1f} ({finding.cvss_vector})"
+        if finding.cvss_vector
+        else "not scored"
+    )
+    lines = [
+        f"### {index}. [{finding.severity.value.upper()}] {finding.title}",
+        "",
+        f"- **Check:** `{finding.check_id}`",
+        f"- **URL:** `{finding.url}`",
+        f"- **CVSS:** {score}",
+        f"- **Confidence:** {finding.confidence}",
+        f"- **Verification:** {finding.verification}",
+        "",
+        finding.description,
+        "",
+    ]
+    if finding.impact:
+        lines.extend(["**Impact**", "", finding.impact, ""])
+    lines.extend(["**Evidence**", ""])
+    for record in finding.records:
+        for record_line in record.describe().splitlines():
+            lines.append(f"    {record_line}")
+    # Indented code block: evidence is reproduced verbatim and must not be
+    # reinterpreted as Markdown.
+    for evidence_line in finding.evidence.splitlines() or [""]:
+        lines.append(f"    {evidence_line}" if evidence_line.strip() else "")
+    lines.extend(["", "**Remediation**", "", finding.remediation, ""])
+    return lines
+
+
 def render_markdown(result: ScanResult, context: ReportContext) -> str:
     """Render the report as Markdown."""
 
@@ -72,7 +133,7 @@ def render_markdown(result: ScanResult, context: ReportContext) -> str:
         f"**Finished:** {result.finished_at}  ",
         f"**Duration:** {result.duration_seconds:.1f}s  ",
         f"**Requests:** {result.requests_made}  ",
-        f"**Mode:** {'passive only' if result.passive_only else 'passive + active probes'}  ",
+        f"**Mode:** {_mode(result)}  ",
         "",
         "## Summary",
         "",
@@ -82,6 +143,17 @@ def render_markdown(result: ScanResult, context: ReportContext) -> str:
     for label, count in _severity_summary(result):
         lines.append(f"| {label} | {count} |")
     lines.append(f"| **Total** | **{len(result.findings)}** |")
+    lines.append("")
+    lines.extend(["| Verification | Findings |", "| --- | --- |"])
+    for state, count in _verification_summary(result):
+        lines.append(f"| {state} | {count} |")
+    lines.append("")
+    lines.append(
+        "CONFIRMED means this run reproduced the effect the check describes. It "
+        "does not mean the whole exploit chain was executed; where a check can "
+        "only establish a precondition (a reflected marker, a missing token) the "
+        "finding is POTENTIAL."
+    )
     lines.append("")
 
     if not result.findings:
@@ -93,29 +165,14 @@ def render_markdown(result: ScanResult, context: ReportContext) -> str:
             ]
         )
 
-    if result.findings:
-        lines.extend(["## Findings", ""])
-        for index, finding in enumerate(result.findings, start=1):
-            lines.extend(
-                [
-                    f"### {index}. [{finding.severity.value.upper()}] {finding.title}",
-                    "",
-                    f"- **Check:** `{finding.check_id}`",
-                    f"- **URL:** `{finding.url}`",
-                    f"- **Confidence:** {finding.confidence}",
-                    f"- **Verification:** {finding.verification}",
-                    "",
-                    finding.description,
-                    "",
-                    "**Evidence**",
-                    "",
-                ]
-            )
-            # Indented code block: evidence is reproduced verbatim and must not
-            # be reinterpreted as Markdown.
-            for evidence_line in finding.evidence.splitlines() or [""]:
-                lines.append(f"    {evidence_line}" if evidence_line.strip() else "")
-            lines.extend(["", "**Remediation**", "", finding.remediation, ""])
+    index = 0
+    for heading, group in _groups(result):
+        if not group:
+            continue
+        lines.extend([f"## {heading} ({len(group)})", ""])
+        for finding in group:
+            index += 1
+            lines.extend(_finding_markdown(index, finding))
 
     lines.extend(["## Coverage", "", f"Pages fetched ({len(result.pages)}):", ""])
     if result.pages:
@@ -144,13 +201,21 @@ def _text_finding(index: int, finding: Finding) -> list[str]:
         f"[{index}] {finding.severity.value.upper()}  {finding.title}",
         f"    check       {finding.check_id}",
         f"    url         {finding.url}",
+        f"    cvss        {finding.cvss_score:.1f} {finding.cvss_vector}".rstrip(),
         f"    confidence  {finding.confidence}",
         f"    verified    {finding.verification}",
         "    description",
     ]
     for line in finding.description.splitlines() or [""]:
         lines.append(f"      {line}")
+    if finding.impact:
+        lines.append("    impact")
+        for line in finding.impact.splitlines():
+            lines.append(f"      {line}")
     lines.append("    evidence")
+    for record in finding.records:
+        for line in record.describe().splitlines():
+            lines.append(f"      {line}")
     for line in finding.evidence.splitlines() or [""]:
         lines.append(f"      {line}")
     lines.append("    remediation")
@@ -176,7 +241,7 @@ def render_text(result: ScanResult, context: ReportContext) -> str:
         f"finished    {result.finished_at}",
         f"duration    {result.duration_seconds:.1f}s",
         f"requests    {result.requests_made}",
-        f"mode        {'passive only' if result.passive_only else 'passive + active probes'}",
+        f"mode        {_mode(result)}",
         "",
         "SUMMARY",
         "-" * 7,
@@ -184,12 +249,19 @@ def render_text(result: ScanResult, context: ReportContext) -> str:
     for label, count in _severity_summary(result):
         lines.append(f"  {label.lower():<10}{count}")
     lines.append(f"  {'total':<10}{len(result.findings)}")
+    for state, count in _verification_summary(result):
+        lines.append(f"  {state.lower():<13}{count}")
     lines.append("")
 
     if result.findings:
-        lines.extend(["FINDINGS", "-" * 8, ""])
-        for index, finding in enumerate(result.findings, start=1):
-            lines.extend(_text_finding(index, finding))
+        index = 0
+        for heading_text, group in _groups(result):
+            if not group:
+                continue
+            lines.extend([heading_text.upper(), "-" * len(heading_text), ""])
+            for finding in group:
+                index += 1
+                lines.extend(_text_finding(index, finding))
     else:
         lines.extend(
             [
@@ -218,6 +290,75 @@ def render_text(result: ScanResult, context: ReportContext) -> str:
         lines.append(f"  - {item}")
     lines.append("")
     return "\n".join(lines)
+
+
+def _finding_json(finding: Finding) -> dict[str, object]:
+    return {
+        "check_id": finding.check_id,
+        "title": finding.title,
+        "severity": finding.severity.value,
+        "verification": finding.verification,
+        "confidence": finding.confidence,
+        "url": finding.url,
+        "description": finding.description,
+        "impact": finding.impact,
+        "cvss": {
+            "vector": finding.cvss_vector,
+            "score": finding.cvss_score,
+        },
+        "evidence": {
+            "summary": finding.evidence,
+            "requests": [
+                {
+                    "label": record.label,
+                    "method": record.method,
+                    "url": record.url,
+                    "status_code": record.status_code,
+                    "content_type": record.content_type,
+                    "bytes_received": record.bytes_received,
+                    "elapsed_seconds": record.elapsed_seconds,
+                    "observed": record.observed,
+                }
+                for record in finding.records
+            ],
+        },
+        "remediation": finding.remediation,
+    }
+
+
+def render_json(result: ScanResult, context: ReportContext) -> str:
+    """Render the report as JSON, with the same content as the other formats."""
+
+    payload = {
+        "schema": "aurora.report/1",
+        "program": context.program,
+        "version": context.version,
+        "operator": context.operator,
+        "target": result.target,
+        "scope_rule": result.scope_rule,
+        "started_at": result.started_at,
+        "finished_at": result.finished_at,
+        "duration_seconds": round(result.duration_seconds, 3),
+        "mode": "passive" if result.passive_only else "passive+active",
+        "requests_made": result.requests_made,
+        "summary": {
+            "total": len(result.findings),
+            "severity": {
+                label.lower(): count for label, count in _severity_summary(result)
+            },
+            "verification": {
+                state.lower(): count for state, count in _verification_summary(result)
+            },
+        },
+        "findings": [_finding_json(finding) for finding in result.findings],
+        "coverage": {
+            "pages": list(result.pages),
+            "skipped": list(result.skipped),
+            "errors": list(result.errors),
+        },
+        "limitations": list(_LIMITATIONS),
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
 def _safe_host(target: str) -> str:
@@ -253,6 +394,9 @@ def write_reports(
         elif kind == "txt":
             path = directory / f"{name}.txt"
             path.write_text(render_text(result, context), encoding="utf-8")
+        elif kind == "json":
+            path = directory / f"{name}.json"
+            path.write_text(render_json(result, context), encoding="utf-8")
         else:  # pragma: no cover - guarded by the CLI choices
             raise ValueError(f"unsupported report format {kind!r}")
         written.append(path)

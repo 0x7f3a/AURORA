@@ -136,30 +136,33 @@ python3 run.py scan https://lab.test/
 With no URL argument `scan` prompts for the target. It refuses to touch anything
 outside the scope in `config.json`: if the target is not covered, it says so and
 offers to add the origin (and, for a local lab, to permit loopback addresses).
-Then it crawls that origin, runs the baseline checks and writes
-`<home>/reports/scan-<host>-<timestamp>.md` and the same report as `.txt`.
+Then it crawls that origin, runs the passive checks, validates the findings that
+can be tested with a GET request, and writes
+`<home>/reports/scan-<host>-<timestamp>.md` and the same report as `.txt` — or
+`.json` with `--format json`.
 
 Sample output:
 
 ```text
 scope       include http://127.0.0.1:8080/
 transport   stdlib
-mode        passive + active probes
+mode        passive + active validation
 
-pages       4
-requests    25
-findings    6 (high 2, medium 2, low 1, info 1)
-  HIGH    exposure.git-config              http://127.0.0.1:8080/.git/config
-  HIGH    sqli.error-based                 http://127.0.0.1:8080/item?id=1%27
-  MEDIUM  xss.reflected                    http://127.0.0.1:8080/search?q=...
-  MEDIUM  cookies.httponly                 http://127.0.0.1:8080/
-  LOW     headers.content-security-policy  http://127.0.0.1:8080/
-  INFO    disclosure.server                http://127.0.0.1:8080/
+pages       6
+requests    39
+findings    21 (high 6, medium 5, low 4, info 6)
+verified    16 confirmed, 5 potential, 0 inconclusive
+  HIGH     5.9  forms.password-over-http       http://127.0.0.1:8080/
+  HIGH     7.5  exposure.env                   http://127.0.0.1:8080/.env
+  HIGH     7.5  lfi.path-traversal             http://127.0.0.1:8080/download?file=../../etc/passwd
+  HIGH     7.5  sqli.error-based               http://127.0.0.1:8080/item?id=1%27
+  MEDIUM   4.3  open-redirect.parameter        http://127.0.0.1:8080/go?next=//aurora-7f3a.invalid/
+  MEDIUM   6.1  xss.reflected                  http://127.0.0.1:8080/search?q=...
 report      ./lab/reports/scan-127.0.0.1-20261128-104501.md
 ```
 
-Options: `--report PATH` (a `.md`/`.txt` file or a directory), `--format
-{md,txt,both}`, `--max-pages N`, `--max-active-requests N`, `--passive-only`,
+Options: `--report PATH` (a `.md`/`.txt`/`.json` file or a directory), `--format
+{md,txt,json,both}`, `--max-pages N`, `--max-active-requests N`, `--passive-only`,
 `--allow-private`, `--yes` (add an out-of-scope target without asking).
 
 What the checks cover:
@@ -171,14 +174,17 @@ What the checks cover:
 | Cookies | Secure, HttpOnly, SameSite |
 | Disclosure | `Server` / `X-Powered-By` banners, sensitive HTML comments, directory listing, `robots.txt` |
 | Forms | password over HTTP, password in a query string, missing anti-CSRF token, autocomplete, cross-origin action |
-| Input | reflected parameter (marker with quotes and tags), database error from a single quote |
+| Input | reflected parameter (marker with quotes and tags), database error from a single quote, path traversal for parameters named or shaped like a file path, open redirect for parameters named like a redirect target |
 | Exposure | `.git/config`, `.env`, `WEB-INF/web.xml`, `server-status`, `server-info`, `phpinfo.php`, `backup.sql`, `backup.zip`, `config.php.bak`, `web.config`, `.htaccess`, `docker-compose.yml`, `Dockerfile`, `.DS_Store` |
 
-Only `GET` is sent. Nothing is exploited: no form is submitted, no session is
-used, and a reflected payload or a database error is reported as `POTENTIAL`
-because execution was not verified. Findings that describe a host as a whole
-(missing headers, cookie flags, banners) are reported once per origin, not once
-per page.
+Only `GET` is sent. No form is submitted, no session is used, and nothing is
+written or extracted. Validation goes as far as one request can prove: a
+traversal read of `/etc/passwd` and a redirect to another origin are `CONFIRMED`
+because the effect was reproduced, while a reflected marker and a database error
+stay `POTENTIAL` because script execution and data access were not driven.
+Every finding carries a CVSS v3.1 base vector from a rule table, and findings
+that describe a host as a whole (missing headers, cookie flags, banners) are
+reported once per origin, not once per page.
 
 `scope add` parses the URL once and stores the explicit rule, so the config
 stays readable and diffable:

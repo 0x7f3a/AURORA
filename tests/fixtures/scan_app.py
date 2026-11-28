@@ -30,6 +30,8 @@ _INDEX = """<!doctype html>
 </form>
 <p><a href="/search?q=hello">search</a></p>
 <p><a href="/item?id=1">first item</a></p>
+<p><a href="/download?file=readme.txt">readme</a></p>
+<p><a href="/go?next=/home">home</a></p>
 <p><a href="/missing-page">broken link</a></p>
 </body></html>
 """
@@ -78,6 +80,24 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, b"[core]\n\tbare = false\n", content_type="text/plain")
         elif route == "/.env":
             self._send(200, b"APP_KEY=base64:not-a-real-key\n", content_type="text/plain")
+        elif route == "/download":
+            value = query.get("file", [""])[0]
+            if "etc/passwd" in value or ".." in value:
+                self._send(
+                    200,
+                    "root:x:0:0:root:/root:/bin/bash\n",
+                    content_type="text/plain; charset=utf-8",
+                )
+            else:
+                self._send(
+                    200,
+                    "AURORA scan lab readme\n",
+                    content_type="text/plain; charset=utf-8",
+                )
+        elif route == "/go":
+            self._redirect(query.get("next", ["/"])[0] or "/")
+        elif route == "/home":
+            self._send(200, b"<html><body>home</body></html>", content_type="text/html")
         elif route == "/robots.txt":
             self._send(200, b"User-agent: *\nDisallow: /admin\n", content_type="text/plain")
         elif route == "/phpinfo.php":
@@ -102,6 +122,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD" and payload:
             self.wfile.write(payload)
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 class ScanApp:
