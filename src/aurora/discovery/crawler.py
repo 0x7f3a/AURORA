@@ -49,6 +49,7 @@ class Page:
     body: str
     document: HtmlDocument
     elapsed_seconds: float
+    body_bytes: int = 0
 
     @property
     def scheme(self) -> str:
@@ -140,6 +141,7 @@ async def crawl(
             body=body,
             document=document,
             elapsed_seconds=result.elapsed_seconds,
+            body_bytes=len(result.body),
         )
         pages.append(page)
 

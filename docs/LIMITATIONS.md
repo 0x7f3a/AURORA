@@ -4,7 +4,7 @@ This file states what has been verified, what has not, and what does not exist.
 It is updated at every milestone; if a claim cannot be backed by a command that
 was executed, it does not belong in the README.
 
-Last updated: Phase 4 plus URL targets and Windows CI (`0.1.0-dev`).
+Last updated: Phase 4 plus URL targets, active validation and Windows CI (`0.1.0-dev`).
 
 ---
 
@@ -12,8 +12,9 @@ Last updated: Phase 4 plus URL targets and Windows CI (`0.1.0-dev`).
 
 | Claim | Status |
 |---|---|
-| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 336 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, 336 tests, CLI smoke test | **TESTED in CI** (run on PR #3) |
+| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 400 tests, HTTP/HTTPS fixtures | **TESTED** |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, 336 tests, CLI smoke test | **TESTED in CI** (run on PR #3, before the validation suite existed) |
+| The 400-test suite on Windows | **NOT EXECUTED** — the validation tests added after PR #3 have not run on a Windows runner yet |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
@@ -62,24 +63,37 @@ unexecuted.
   password forms (HTTP, GET, missing token, autocomplete, cross-origin action),
   reflected parameter, database error from a single quote, a fixed list of
   exposed paths, and `robots.txt` disclosure.
-- Reporting: Markdown and plain-text writer with severity, confidence and
-  verification per finding, plus coverage, errors, skipped URLs and limitations.
+- Active validation: a marker payload per discovered parameter (unencoded
+  reflection), a single quote (database error), a traversal sequence for
+  parameters named or shaped like a file path (either `/etc/passwd` comes back
+  or it does not) and an off-origin URL for parameters named like a redirect
+  target. The path and redirect probes are chosen from the parameter's name and
+  value, so the request budget is not spent on probes that cannot apply.
+- Evidence and scoring: each finding carries the request metadata that produced
+  it (method, URL, status, content type, size, timing), redacted with the same
+  rules as the logs; CVSS v3.1 base vectors come from a rule table keyed by check
+  id and are evaluated with the specification's base equations.
+- Reporting: Markdown, plain-text and JSON writers with severity, confidence,
+  CVSS and verification per finding, grouped into confirmed and potential
+  findings, plus coverage, errors, skipped URLs and limitations.
 - CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
   `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
   crawls, runs the checks, writes the report).
-- 377 automated tests on Linux (311 unit, 56 integration, 10 cross-platform).
+- 400 automated tests on Linux.
 
 ## 3. Not implemented
 
-- **Verification engine.** A reflected payload or a database error is reported
-  as `POTENTIAL`; nothing replays an exploit to prove impact, and no
-  observations, findings or evidence rows are written to SQLite yet — the only
-  artefact of a scan is the report file.
+- **Validation beyond single requests.** Validation proves only the effect one
+  GET request can reach: an unencoded reflection (still `POTENTIAL`, because no
+  browser was driven), a database error, a traversal read of one well-known
+  file, an off-origin redirect. No data is extracted, no exploit chain is
+  completed, and no observations, findings or evidence rows are written to
+  SQLite yet — the only artefact of a scan is the report file.
 - **Discovery depth.** Links and iframe sources on the starting origin only, at
   the page cap; no JavaScript execution, no sitemap, no directory wordlist, and
   `robots.txt` entries are reported rather than crawled.
-- **Reporting.** Markdown and plain text only; no HTML or JSON output and no
-  report storage keyed to an assessment.
+- **Reporting.** Markdown, plain text and JSON; no HTML output and no report
+  storage keyed to an assessment.
 - **Native C component.** No `CMakeLists.txt`, no C source, no loader.
   `aurora version` correctly reports `libaurora.so (not built)`.
 - **Assessment lifecycle.** No `assess` command; `scan` runs without creating an
@@ -110,7 +124,7 @@ unexecuted.
 ## 5. Testing gaps
 
 **Which tests skipped where.** On Linux (`os.name != "nt"`, `127.0.0.2`
-bindable) the suite reports `377 passed`, `0 skipped`. Exactly three tests can
+bindable) the suite reports `400 passed`, `0 skipped`. Exactly three tests can
 skip on other platforms, for stated reasons:
 
 | Test | Skips when | Reason |

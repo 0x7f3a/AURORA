@@ -1,37 +1,50 @@
-"""The assessment runner: discovery, checks, findings.
+"""The assessment runner: discovery, checks, validation, findings.
 
 One run performs, in order:
 
 1. a bounded same-origin crawl of the target;
 2. passive checks over every response the crawl already fetched;
-3. active probes, if enabled — reflection tests on discovered parameters,
-   a single-quote database-error probe, a fixed sensitive-path list and
-   robots.txt;
-4. deduplication and ordering of findings.
+3. active validation, if enabled:
+
+   * a marker payload per discovered parameter, to see whether output is
+     reflected unencoded;
+   * a single quote per parameter, to provoke a database error;
+   * a traversal payload for parameters that name a file or path, which either
+     returns ``/etc/passwd`` or does not;
+   * an off-origin URL for parameters that name a redirect target;
+   * a fixed sensitive-path list and robots.txt;
+
+4. CVSS scoring from the rule table, de-duplication and ordering.
+
+Which of the optional probes runs is decided by the parameter's name and value,
+so the request budget is spent where the application's own vocabulary suggests
+it will matter.
 
 Every request goes through the enforcing transport, so the scope policy, the
-request budget and the rate limiter apply exactly as they do elsewhere. A
-probe that fails is recorded as an error and the run continues; only an
-exhausted budget stops the run early, because continuing would violate the
-envelope the operator authorised.
+request budget and the rate limiter apply exactly as they do elsewhere. A probe
+that fails is recorded as an error and the run continues; only an exhausted
+budget stops the run early, because continuing would violate the envelope the
+operator authorised.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Callable
 from urllib.parse import parse_qsl
 
 from aurora.assessment import checks
-from aurora.assessment.models import Finding, ScanResult
+from aurora.assessment.models import Evidence, Finding, ScanResult
 from aurora.discovery.crawler import Page, crawl
 from aurora.errors import AuroraError
 from aurora.net.errors import BudgetExhausted
 from aurora.net.protocol import HttpFetcher
+from aurora.observability.redaction import redact_url
 from aurora.scope.policy import ScopePolicy
 from aurora.scope.urls import NormalizedURL, normalize_url
+from aurora.verification import scoring
 
 __all__ = ["ScanOptions", "parameter_targets", "run_scan"]
 
@@ -54,13 +67,14 @@ class _ParameterTarget:
     url: NormalizedURL
     index: int
     name: str
+    value: str
 
 
 def _parameterized(url: NormalizedURL) -> list[_ParameterTarget]:
     pairs = parse_qsl(url.query, keep_blank_values=True)
     return [
-        _ParameterTarget(url=url, index=index, name=name)
-        for index, (name, _value) in enumerate(pairs)
+        _ParameterTarget(url=url, index=index, name=name, value=value)
+        for index, (name, value) in enumerate(pairs)
     ]
 
 
@@ -108,13 +122,34 @@ async def _active_checks(
     findings: list[Finding] = []
     errors: list[str] = []
     budget = max(0, limit)
+    exhausted = f"active probe budget of {limit} requests reached"
 
     async def fetch(url: str):  # noqa: ANN202 - local helper
         nonlocal budget
         if budget < 1:
-            raise BudgetExhausted(f"active probe budget of {limit} requests reached")
+            raise BudgetExhausted(exhausted)
         budget -= 1
         return await fetcher.fetch(url)
+
+    async def validate(
+        parameter: _ParameterTarget,
+        label: str,
+        run: Callable[[], Awaitable[Finding | None]],
+    ) -> Finding | None:
+        """Run one probe, charging the budget whether or not it succeeds."""
+
+        nonlocal budget
+        notify(f"probe  {parameter.url.to_url()} → {parameter.name} ({label})")
+        try:
+            result = await run()
+        except BudgetExhausted:
+            raise
+        except AuroraError as exc:
+            budget -= 1
+            errors.append(f"{parameter.url.to_url()}: {exc}")
+            return None
+        budget -= 1
+        return result
 
     baselines: dict[str, str] = {}
 
@@ -132,44 +167,53 @@ async def _active_checks(
             baselines[url_text] = baseline.body.decode("latin-1", "replace")
             notify(f"probe  {url_text} (baseline)")
 
-        notify(f"probe  {url_text} → {parameter.name}")
-        if budget < 1:
-            errors.append(f"active probe budget of {limit} requests reached")
-            break
-        try:
-            reflection = await checks.probe_reflection(
-                fetcher, parameter.url, parameter.index, parameter.name
+        kind = checks.parameter_kind(parameter.name, parameter.value)
+        baseline_body = baselines[url_text]
+        probes: list[tuple[str, Callable[[], Awaitable[Finding | None]]]] = [
+            (
+                "reflection",
+                lambda p=parameter: checks.probe_reflection(  # noqa: B023 - bound per iteration
+                    fetcher, p.url, p.index, p.name
+                ),
+            ),
+            (
+                "database",
+                lambda p=parameter, body=baseline_body: checks.probe_sql_error(  # noqa: B023
+                    fetcher, p.url, p.index, p.name, body
+                ),
+            ),
+        ]
+        if kind == "path":
+            probes.append(
+                (
+                    "traversal",
+                    lambda p=parameter, body=baseline_body: checks.probe_path_traversal(  # noqa: B023
+                        fetcher, p.url, p.index, p.name, body
+                    ),
+                )
             )
-            budget -= 1
-        except BudgetExhausted as exc:
-            errors.append(str(exc))
-            break
-        except AuroraError as exc:
-            errors.append(f"{url_text}: {exc}")
-            reflection = None
-        if reflection is not None:
-            findings.append(reflection)
+        elif kind == "redirect":
+            probes.append(
+                (
+                    "redirect",
+                    lambda p=parameter: checks.probe_open_redirect(  # noqa: B023
+                        fetcher, p.url, p.index, p.name
+                    ),
+                )
+            )
 
+        for label, probe in probes:
+            if budget < 1:
+                errors.append(exhausted)
+                break
+            try:
+                finding = await validate(parameter, label, probe)
+            except BudgetExhausted:
+                break
+            if finding is not None:
+                findings.append(finding)
         if budget < 1:
-            errors.append(f"active probe budget of {limit} requests reached")
             break
-        try:
-            injection = await checks.probe_sql_error(
-                fetcher,
-                parameter.url,
-                parameter.index,
-                parameter.name,
-                baselines[url_text],
-            )
-            budget -= 1
-        except BudgetExhausted as exc:
-            errors.append(str(exc))
-            break
-        except AuroraError as exc:
-            errors.append(f"{url_text}: {exc}")
-            injection = None
-        if injection is not None:
-            findings.append(injection)
 
     try:
         exposed, exposure_errors = await checks.probe_sensitive_paths(fetcher, target)
@@ -187,6 +231,33 @@ async def _active_checks(
     errors.extend(robots_errors)
 
     return findings, errors
+
+
+def _page_evidence(page: Page) -> Evidence:
+    """The request that produced a passive finding, as report metadata."""
+
+    content_type = {name.lower(): value for name, value in page.headers.items()}.get(
+        "content-type", ""
+    )
+    return Evidence(
+        label="page",
+        method="GET",
+        url=redact_url(page.url),
+        status_code=page.status_code,
+        content_type=content_type,
+        bytes_received=page.body_bytes,
+        elapsed_seconds=round(float(page.elapsed_seconds), 3),
+    )
+
+
+def _with_page_evidence(page: Page, findings: list[Finding]) -> list[Finding]:
+    if not findings:
+        return []
+    record = _page_evidence(page)
+    return [
+        finding if finding.records else replace(finding, records=(record,))
+        for finding in findings
+    ]
 
 
 async def run_scan(
@@ -216,17 +287,19 @@ async def run_scan(
     findings: list[Finding] = []
     for page in crawled.pages:
         notify(f"check  {page.url}")
-        findings.extend(checks.check_transport(page))
-        findings.extend(checks.check_security_headers(page))
-        findings.extend(checks.check_cookies(page))
-        findings.extend(checks.check_disclosure(page))
-        findings.extend(checks.check_comments(page))
-        findings.extend(checks.check_directory_listing(page))
-        findings.extend(checks.check_forms(page))
+        page_findings: list[Finding] = []
+        page_findings.extend(checks.check_transport(page))
+        page_findings.extend(checks.check_security_headers(page))
+        page_findings.extend(checks.check_cookies(page))
+        page_findings.extend(checks.check_disclosure(page))
+        page_findings.extend(checks.check_comments(page))
+        page_findings.extend(checks.check_directory_listing(page))
+        page_findings.extend(checks.check_forms(page))
+        findings.extend(_with_page_evidence(page, page_findings))
 
     errors = list(crawled.errors)
     if options.active and crawled.pages:
-        notify("probe  active checks")
+        notify("probe  active validation")
         active_findings, active_errors = await _active_checks(
             fetcher,
             target,
@@ -237,8 +310,9 @@ async def run_scan(
         findings.extend(active_findings)
         errors.extend(active_errors)
 
+    scored = scoring.apply(findings)
     unique: dict[tuple[str, str, str], Finding] = {}
-    for finding in findings:
+    for finding in scored:
         unique.setdefault(_group_key(finding), finding)
     ordered = tuple(sorted(unique.values(), key=Finding.sort_key))
 
@@ -265,8 +339,9 @@ def _group_key(finding: Finding) -> tuple[str, str, str]:
 
     A missing header on ten pages is one finding about the origin, so the key is
     the origin for checks that describe the host as a whole. A reflected
-    parameter, an exposed file or a comment is about one URL and keeps its own
-    key, otherwise two different injection points would collapse into one.
+    parameter, an exposed file, a traversal read or a redirect is about one URL
+    and keeps its own key, otherwise two different injection points would
+    collapse into one.
     """
 
     if finding.check_id.startswith(("headers.", "transport.", "cookies.", "disclosure.")):

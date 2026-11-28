@@ -23,10 +23,13 @@ import re
 from collections.abc import Mapping
 from urllib.parse import parse_qsl, urlencode
 
-from aurora.assessment.models import Finding, Severity
+from aurora.assessment.models import Evidence, Finding, Severity
 from aurora.discovery.crawler import Page
 from aurora.errors import AuroraError
+from aurora.net.errors import ScopeViolation
 from aurora.net.protocol import HttpFetcher
+from aurora.net.result import FetchResult
+from aurora.observability.redaction import redact_text, redact_url
 from aurora.scope.urls import NormalizedURL, normalize_url
 
 __all__ = [
@@ -37,6 +40,9 @@ __all__ = [
     "check_forms",
     "check_security_headers",
     "check_transport",
+    "parameter_kind",
+    "probe_open_redirect",
+    "probe_path_traversal",
     "probe_reflection",
     "probe_robots",
     "probe_sensitive_paths",
@@ -258,6 +264,39 @@ _SQL_ERRORS: tuple[str, ...] = (
 
 _MARKER = "7f3a"
 
+#: Parameter names that conventionally carry a file name or a path. The names
+#: decide which extra probe is worth a request: a traversal payload aimed at
+#: ``q`` is a wasted request, and a redirect probe aimed at ``id`` proves nothing.
+_PATH_PARAMETER = re.compile(
+    r"(file|filename|filepath|path|page|template|document|doc|download|include|"
+    r"view|folder|directory|resource|asset|locale|language|load|read|content)",
+    re.IGNORECASE,
+)
+_REDIRECT_PARAMETER = re.compile(
+    r"(redirect|return|returnto|goto|next|destination|dest|continue|callback|"
+    r"back|target|url|uri|link)",
+    re.IGNORECASE,
+)
+
+#: A traversal sequence that reads a file present on every POSIX host. Nothing
+#: user-specific is touched and nothing is written.
+_TRAVERSAL_PAYLOAD = "../../../../../../etc/passwd"
+_TRAVERSAL_MARKERS: tuple[str, ...] = (
+    "root:x:0:0:",
+    "root:*:0:0:",
+    "[boot loader]",
+    "[extensions]",
+)
+
+#: A protocol-relative URL on a domain reserved by RFC 2606, so the probe can
+#: never reach a real host even if a redirect were followed.
+_OPEN_REDIRECT_PAYLOAD = "//aurora-7f3a.invalid/"
+
+
+def _record(label: str, result: FetchResult, observed: str = "") -> Evidence:
+    """One request, captured as replayable metadata for the report."""
+
+    return Evidence.from_result(label, result, observed=observed)
 
 def _finding(
     check_id: str,
@@ -270,6 +309,7 @@ def _finding(
     *,
     confidence: str = "high",
     verification: str = "CONFIRMED",
+    records: tuple[Evidence, ...] = (),
 ) -> Finding:
     return Finding(
         check_id=check_id,
@@ -281,6 +321,7 @@ def _finding(
         remediation=remediation,
         confidence=confidence,
         verification=verification,
+        records=records,
     )
 
 
@@ -614,8 +655,20 @@ def check_forms(page: Page) -> list[Finding]:
 # ---------------------------------------------------------------- active
 
 
-def with_parameter(url: NormalizedURL, index: int, value: str) -> NormalizedURL:
-    """Return *url* with the parameter at *index* replaced by *value*."""
+def with_parameter(
+    url: NormalizedURL,
+    index: int,
+    value: str,
+    *,
+    safe: str = "",
+) -> NormalizedURL:
+    """Return *url* with the parameter at *index* replaced by *value*.
+
+    ``safe`` is passed to :func:`urllib.parse.urlencode`. Traversal and redirect
+    payloads need literal ``/`` separators: percent-encoding them would change
+    the value the server receives, and AURORA's canonicalisation refuses an
+    encoded path separator on purpose.
+    """
 
     pairs = parse_qsl(url.query, keep_blank_values=True)
     if index >= len(pairs):
@@ -629,7 +682,7 @@ def with_parameter(url: NormalizedURL, index: int, value: str) -> NormalizedURL:
         host=url.host,
         port=url.port,
         path=url.path,
-        query=urlencode(replaced),
+        query=urlencode(replaced, safe=safe),
     )
 
 
@@ -655,6 +708,7 @@ async def probe_reflection(
     signature = _payload_signature()
     if signature not in body:
         return None
+    snippet = _snippet(body, signature)
     return _finding(
         "xss.reflected",
         f"Parameter '{name}' is reflected without encoding",
@@ -664,12 +718,12 @@ async def probe_reflection(
         "brackets and quotes intact. That is the precondition for reflected "
         "cross-site scripting: a crafted link can run script in the victim's "
         "session. Script execution itself was not executed or confirmed.",
-        f"Response contains {signature!r} verbatim: "
-        + _snippet(body, signature),
+        f"Response contains {signature!r} verbatim: " + snippet,
         "Encode output contextually (HTML entity encoding for HTML, JS escaping "
         "for script blocks) and validate or reject markup on input.",
         confidence="medium",
         verification="POTENTIAL",
+        records=(_record("probe", response, f"{signature!r} in body: {snippet}"),),
     )
 
 
@@ -690,6 +744,7 @@ async def probe_sql_error(
     baseline = baseline_body.lower()
     for signature in _SQL_ERRORS:
         if signature in body and signature not in baseline:
+            snippet = _snippet(body, signature)
             return _finding(
                 "sqli.error-based",
                 f"Parameter '{name}' produces a database error",
@@ -699,12 +754,15 @@ async def probe_sql_error(
                 "into a database error. That indicates the value reaches a query "
                 "without parameterisation, the condition behind SQL injection. The "
                 "injection was not exploited further.",
-                f"Response contains {signature!r}: " + _snippet(body, signature),
+                f"Response contains {signature!r}: " + snippet,
                 "Use parameterised queries (prepared statements) for every value "
                 "that reaches the database, and stop returning raw database errors "
                 "to clients.",
                 confidence="medium",
                 verification="POTENTIAL",
+                records=(
+                    _record("probe", response, f"quote appended; body contains {signature!r}"),
+                ),
             )
     return None
 
@@ -746,6 +804,7 @@ async def probe_sensitive_paths(
                 f"GET {probe_url.to_url()} → 200, body contains "
                 f"{matched!r}: " + _snippet(body, matched),
                 remediation,
+                records=(_record("probe", response, f"body contains {matched!r}"),),
             )
         )
     return findings, errors
@@ -786,3 +845,126 @@ async def probe_robots(
         ),
         [],
     )
+
+
+def parameter_kind(name: str, value: str = "") -> str:
+    """Classify a parameter so only the probes that fit it are sent.
+
+    ``redirect`` and ``path`` are claimed by name first, because a parameter
+    called ``next`` or ``file`` is far more likely to be used as one than a
+    parameter called ``q``. A generic parameter whose value already looks like a
+    path is treated as one, since ``?template=./views/home`` names a file too.
+    """
+
+    lowered = name.strip().lower()
+    if _REDIRECT_PARAMETER.search(lowered):
+        return "redirect"
+    if _PATH_PARAMETER.search(lowered):
+        return "path"
+    if value.startswith(("/", "./", "../", "~/")) or "\\" in value:
+        return "path"
+    if "/" in value and len(value) < 200:
+        return "path"
+    return "generic"
+
+
+async def probe_path_traversal(
+    fetcher: HttpFetcher,
+    url: NormalizedURL,
+    index: int,
+    name: str,
+    baseline_body: str = "",
+) -> Finding | None:
+    """Send a traversal sequence and look for a file that should not be served.
+
+    The payload reads ``/etc/passwd``, which exists on every POSIX host and
+    contains no user data. Either the file came back or it did not; nothing is
+    written and no directory is listed. A marker already present in the
+    baseline response is not treated as a result.
+    """
+
+    probe_url = with_parameter(url, index, _TRAVERSAL_PAYLOAD, safe="/")
+    response = await fetcher.fetch(probe_url.to_url())
+    body = response.body.decode("latin-1", "replace")
+    marker = next(
+        (
+            item
+            for item in _TRAVERSAL_MARKERS
+            if item in body and item not in baseline_body
+        ),
+        None,
+    )
+    if marker is None:
+        return None
+    snippet = _snippet(body, marker)
+    return _finding(
+        "lfi.path-traversal",
+        f"Parameter '{name}' returns files from outside the web root",
+        Severity.HIGH,
+        probe_url.to_url(),
+        "A traversal sequence in this parameter returned the contents of "
+        "/etc/passwd. The value reaches a filesystem path without being confined "
+        "to the intended directory, so any file the application can read is "
+        "reachable — configuration, keys, source. Only that one well-known file "
+        "was read.",
+        f"Response contains {marker!r}: " + snippet,
+        "Resolve the requested name against a fixed base directory, reject any "
+        "value containing traversal, a separator or an absolute path, and serve "
+        "files by identifier rather than by user-supplied path.",
+        records=(_record("probe", response, f"{marker!r}: {snippet}"),),
+    )
+
+
+async def probe_open_redirect(
+    fetcher: HttpFetcher,
+    url: NormalizedURL,
+    index: int,
+    name: str,
+) -> Finding | None:
+    """Point a redirect parameter at another origin and see whether it is used.
+
+    The transport refuses to follow a redirect that leaves the authorised
+    scope, so the evidence is the refusal itself: the application issued a
+    ``Location`` for a host it does not own. No request reaches that host, and
+    the payload uses a reserved ``.invalid`` name so it never could.
+    """
+
+    probe_url = with_parameter(url, index, _OPEN_REDIRECT_PAYLOAD, safe="/")
+    try:
+        await fetcher.fetch(probe_url.to_url())
+    except ScopeViolation as exc:
+        message = redact_text(str(exc))
+        if "aurora-7f3a.invalid" not in message:
+            # The refusal was about something other than the value we injected,
+            # so it says nothing about this parameter.
+            return None
+        return _finding(
+            "open-redirect.parameter",
+            f"Parameter '{name}' controls a redirect to another origin",
+            Severity.MEDIUM,
+            probe_url.to_url(),
+            "The value of this parameter was used as the target of a redirect. A "
+            "link on the trusted domain therefore sends a visitor to whatever "
+            "host the attacker chooses, which is used for credential phishing "
+            "and to weaken OAuth redirect-URI checks. The redirect was not "
+            "followed: the transport refused the out-of-scope hop, so no request "
+            "reached the other host.",
+            f"GET {probe_url.to_url()} → redirect to {_OPEN_REDIRECT_PAYLOAD}; "
+            f"transport refused: {message}",
+            "Only allow relative paths or an explicit allow-list of destinations, "
+            "and never take a redirect target straight from a parameter.",
+            confidence="high",
+            records=(
+                Evidence(
+                    label="probe",
+                    method="GET",
+                    url=redact_url(probe_url.to_url()),
+                    status_code=0,
+                    content_type="",
+                    bytes_received=0,
+                    elapsed_seconds=0.0,
+                    observed=message,
+                ),
+            ),
+        )
+    return None

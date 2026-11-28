@@ -28,7 +28,11 @@ from aurora.paths import AppPaths
 from aurora.platform.detect import PlatformInfo
 from aurora.platform.terminal import TerminalInfo
 from aurora.scope.models import ScopeRule, ScopeSettings
-from aurora.assessment.models import ORDERED_SEVERITIES, count_by_severity
+from aurora.assessment.models import (
+    ORDERED_SEVERITIES,
+    count_by_severity,
+    count_by_verification,
+)
 from aurora.assessment.runner import ScanOptions, run_scan, with_request_count
 from aurora.net.factory import create_client, transport_name
 from aurora.reporting.report import ReportContext, write_reports
@@ -51,7 +55,7 @@ examples:
   aurora scope add https://lab.test/app
                                add a URL target to the configured scope
   aurora scan https://lab.test/app
-                               crawl the target, run the checks, write a report
+                               crawl the target, validate the findings, write a report
 
 AURORA is for systems you own or are explicitly authorised to assess.
 """
@@ -177,9 +181,11 @@ def _build_parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         "scan",
         help="scan a target and write a report",
         description=(
-            "Crawl the target, run the baseline checks and write a report. The target "
-            "must be inside the configured scope; when it is not, scan offers to add "
-            "it. Only GET requests are sent and nothing is exploited."
+            "Crawl the target, run the checks, validate what they find and write a "
+            "report. The target must be inside the configured scope; when it is not, "
+            "scan offers to add it. Only GET requests are sent: validation confirms "
+            "an effect (a reflected marker, a database error, a traversal read, an "
+            "off-origin redirect) and never extracts data or changes state."
         ),
     )
     _add_common_flags(scan_parser, suppressed=True)
@@ -195,9 +201,9 @@ def _build_parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     )
     scan_parser.add_argument(
         "--format",
-        choices=("md", "txt", "both"),
+        choices=("md", "txt", "json", "both"),
         default="both",
-        help="report format (default: both)",
+        help="report format: md, txt, json, or both (md+txt; default: both)",
     )
     scan_parser.add_argument(
         "--max-pages",
@@ -216,7 +222,7 @@ def _build_parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     scan_parser.add_argument(
         "--passive-only",
         action="store_true",
-        help="skip the active probes",
+        help="skip the active validation probes",
     )
     scan_parser.add_argument(
         "--allow-private",
@@ -524,7 +530,7 @@ def _report_destination(
 
     path = Path(requested).expanduser()
     suffix = path.suffix.lower().lstrip(".")
-    if suffix in {"md", "txt"}:
+    if suffix in {"md", "txt", "json"}:
         if requested_format != "both" and requested_format != suffix:
             raise UsageError("--format and the --report file suffix disagree")
         return (suffix,), path.parent, path.stem
@@ -565,7 +571,7 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
     console.out(f"scope       {rule_text}")
     console.out(f"transport   {transport_name()}")
     console.out(
-        f"mode        {'passive only' if not options.active else 'passive + active probes'}"
+        f"mode        {'passive only' if not options.active else 'passive + active validation'}"
     )
     console.out("")
 
@@ -607,9 +613,16 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
     console.out(
         f"findings    {len(result.findings)}" + (f" ({summary})" if summary else "")
     )
+    verified = count_by_verification(result.findings)
+    console.out(
+        f"verified    {verified['CONFIRMED']} confirmed, "
+        f"{verified['POTENTIAL']} potential, "
+        f"{verified['INCONCLUSIVE']} inconclusive"
+    )
     for finding in result.findings:
         console.out(
-            f"  {finding.severity.value.upper():<8}{finding.check_id:<32} {finding.url}"
+            f"  {finding.severity.value.upper():<8}{finding.cvss_score:>4.1f}  "
+            f"{finding.check_id:<30} {finding.url}"
         )
     console.out("")
     for path in written:
