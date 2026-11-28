@@ -14,7 +14,9 @@ One run performs, in order:
    * an off-origin URL for parameters that name a redirect target;
    * a fixed sensitive-path list and robots.txt;
 
-4. CVSS scoring from the rule table, de-duplication and ordering.
+4. de-duplication of equivalent findings (with their evidence merged),
+   evidence-driven severity calibration, CVSS scoring from the rule table and
+   ordering.
 
 Which of the optional probes runs is decided by the parameter's name and value,
 so the request budget is spent where the application's own vocabulary suggests
@@ -35,7 +37,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
-from aurora.assessment import checks
+from aurora.assessment import checks, dedup
 from aurora.assessment.models import Evidence, Finding, ScanResult
 from aurora.discovery.crawler import Page, crawl
 from aurora.errors import AuroraError
@@ -292,6 +294,7 @@ async def run_scan(
         page_findings.extend(checks.check_security_headers(page))
         page_findings.extend(checks.check_cookies(page))
         page_findings.extend(checks.check_disclosure(page))
+        page_findings.extend(checks.check_fingerprint(page))
         page_findings.extend(checks.check_comments(page))
         page_findings.extend(checks.check_directory_listing(page))
         page_findings.extend(checks.check_forms(page))
@@ -310,11 +313,10 @@ async def run_scan(
         findings.extend(active_findings)
         errors.extend(active_errors)
 
-    scored = scoring.apply(findings)
-    unique: dict[tuple[str, str, str], Finding] = {}
-    for finding in scored:
-        unique.setdefault(_group_key(finding), finding)
-    ordered = tuple(sorted(unique.values(), key=Finding.sort_key))
+    unique = dedup.deduplicate(findings)
+    calibrated = scoring.calibrate(unique)
+    scored = scoring.apply(calibrated)
+    ordered = tuple(sorted(scored, key=Finding.sort_key))
 
     decision = policy.evaluate(target)
     scope_rule = decision.rule.describe() if decision.rule is not None else "custom policy"
@@ -332,25 +334,6 @@ async def run_scan(
         requests_made=0,
         passive_only=not options.active,
     )
-
-
-def _group_key(finding: Finding) -> tuple[str, str, str]:
-    """Identify a finding for de-duplication.
-
-    A missing header on ten pages is one finding about the origin, so the key is
-    the origin for checks that describe the host as a whole. A reflected
-    parameter, an exposed file, a traversal read or a redirect is about one URL
-    and keeps its own key, otherwise two different injection points would
-    collapse into one.
-    """
-
-    if finding.check_id.startswith(("headers.", "transport.", "cookies.", "disclosure.")):
-        try:
-            origin = normalize_url(finding.url).origin
-        except AuroraError:  # pragma: no cover - findings always hold valid URLs
-            origin = finding.url
-        return (finding.check_id, finding.title, origin)
-    return (finding.check_id, finding.title, finding.url)
 
 
 def with_request_count(result: ScanResult, requests_made: int) -> ScanResult:

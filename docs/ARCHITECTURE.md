@@ -83,7 +83,7 @@ the reporting layer be exercised without a network.
 | `aurora.net` | Address policy, resolver, pinning, budgets, redirect-enforcing HTTPX client | Implemented |
 | `aurora.native` | Safe loading and ABI validation of the C component | Planned (Phase 5) |
 | `aurora.discovery` | Bounded same-origin crawl, standard-library HTML extraction | Implemented |
-| `aurora.assessment` | Passive checks, active validation probes, the run loop, findings | Implemented |
+| `aurora.assessment` | Passive checks, active validation probes, header fingerprints, canonical de-duplication, the run loop, findings | Implemented |
 | `aurora.verification` | CVSS v3.1 base vectors and scores from a rule table | Implemented |
 | `aurora.reporting` | Markdown, plain-text and JSON reports | Implemented |
 
@@ -230,15 +230,23 @@ Two separate axes, never collapsed into one score:
 
 | Field | Values |
 |---|---|
-| `verification` | `CONFIRMED`, `POTENTIAL`, `INCONCLUSIVE`, `REJECTED` |
+| `verification` | `CONFIRMED` (this run reproduced the security effect), `POTENTIAL` (the condition was observed, its impact was not demonstrated), `INCONCLUSIVE` (observed but not attributable or not settled), `REJECTED` (reserved for persistence) |
 | `severity` | `info`, `low`, `medium`, `high`, `critical` |
 | `confidence` | `low`, `medium`, `high` |
 
-Severity answers "how bad if true"; confidence answers "how sure are we".
-A `CONFIRMED` finding may still be `low` severity. An `INCONCLUSIVE`
-observation can be retained without ever becoming a finding. The database
-enforces the enumerations with `CHECK` constraints so an invalid state cannot be
-persisted even if application code regresses.
+Severity answers "how bad if true"; confidence answers "how sure are we"; and
+verification answers "how far did this run get". A confirmed observation is not
+a confirmed vulnerability: a missing header is certain and still `POTENTIAL`,
+because nothing in the run used it. Severity is not chosen by the check: it
+comes from the rule table's vector, and
+`aurora.verification.scoring.calibrate` raises the CSP finding only when another
+finding from the same run demonstrates an injection point on the same origin.
+De-duplication lives in `aurora.assessment.dedup`: equivalent URLs (`/path` and
+`/path/`, reordered query parameters) share an identity, and the evidence of
+every occurrence is merged into the finding rather than discarded. An
+`INCONCLUSIVE` observation can be retained without ever becoming a finding. The
+database enforces the enumerations with `CHECK` constraints so an invalid state
+cannot be persisted even if application code regresses.
 
 Every finding carries: public ID, title, description, affected asset, evidence
 references, technical explanation, impact, remediation, limitations, timestamps.

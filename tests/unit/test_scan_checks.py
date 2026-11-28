@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from aurora.assessment import checks
+from aurora.assessment.models import Severity
 from aurora.discovery.crawler import Page
 from aurora.discovery.html import parse_html
 from aurora.net.client import FetchResult
@@ -129,6 +130,7 @@ def test_sensitive_comments_are_reported_with_some_confidence_only():
     findings = checks.check_comments(page)
     assert [finding.check_id for finding in findings] == ["content.sensitive-comment"]
     assert findings[0].verification == "POTENTIAL"
+    assert findings[0].severity is Severity.LOW
 
 
 def test_directory_listing_and_plain_http():
@@ -326,3 +328,135 @@ def test_an_in_scope_redirect_is_not_a_finding():
     fetcher = FakeFetcher({probe_url: (200, b"<html>home</html>")})
 
     assert run(checks.probe_open_redirect(fetcher, url, 0, "next")) is None
+
+
+# ------------------------------------------------- severity and verification
+
+
+def test_missing_headers_are_observations_not_confirmed_vulnerabilities():
+    findings = checks.check_security_headers(make_page("https://lab.test/"))
+    by_id = {finding.check_id: finding for finding in findings}
+    assert by_id["headers.content-security-policy"].severity is Severity.LOW
+    assert by_id["headers.x-content-type-options"].severity is Severity.INFO
+    assert by_id["headers.referrer-policy"].severity is Severity.INFO
+    assert all(finding.verification == "POTENTIAL" for finding in findings)
+
+
+def test_framing_rises_only_when_the_page_has_something_to_click():
+    body = '<form action="/login" method="post"><input type="password" name="p"></form>'
+    interactive = {
+        finding.check_id: finding
+        for finding in checks.check_security_headers(make_page("https://lab.test/", body=body))
+    }
+    plain = {
+        finding.check_id: finding
+        for finding in checks.check_security_headers(make_page("https://lab.test/"))
+    }
+    assert interactive["headers.clickjacking"].severity is Severity.LOW
+    assert plain["headers.clickjacking"].severity is Severity.INFO
+    assert "form" in interactive["headers.clickjacking"].impact
+
+
+def test_a_todo_and_a_debug_note_are_not_the_same_finding():
+    page = make_page(
+        body="<!-- TODO: tidy the header --><!-- debug endpoint at /debug -->"
+    )
+    by_title = {finding.title: finding for finding in checks.check_comments(page)}
+    todo = by_title["HTML comment contains a TODO note"]
+    debug = by_title["HTML comment contains a debugging or internal note"]
+    assert (todo.severity, todo.confidence) == (Severity.INFO, "low")
+    assert (debug.severity, debug.confidence) == (Severity.LOW, "medium")
+    assert todo.verification == debug.verification == "POTENTIAL"
+
+
+def test_a_credential_reference_is_low_confidence_and_carries_no_value():
+    page = make_page(body="<!-- the password reset lives in the admin panel -->")
+    (finding,) = checks.check_comments(page)
+    assert finding.title == "HTML comment references a credential"
+    assert finding.severity is Severity.LOW
+    assert finding.confidence == "low"
+
+
+def test_a_credential_shaped_string_is_inconclusive_and_masked():
+    page = make_page(body="<!-- db password=hunter2secret -->")
+    (finding,) = checks.check_comments(page)
+    assert finding.title == "HTML comment contains a credential-shaped string"
+    assert finding.verification == "INCONCLUSIVE"
+    assert finding.severity is Severity.MEDIUM
+    assert "hunter2secret" not in finding.evidence
+    assert "<redacted>" in finding.evidence
+    assert "not verified" in finding.description
+
+
+def test_a_placeholder_is_a_reference_not_an_exposed_secret():
+    page = make_page(body="<!-- password=changeme -->")
+    (finding,) = checks.check_comments(page)
+    assert finding.title == "HTML comment references a credential"
+    assert finding.verification == "POTENTIAL"
+
+
+def test_several_comments_of_one_kind_are_one_finding_with_all_the_evidence():
+    page = make_page(
+        body="<!-- TODO one --><!-- TODO two --><!-- TODO three --><!-- TODO four -->"
+    )
+    (finding,) = checks.check_comments(page)
+    assert "TODO one" in finding.evidence
+    assert "+1 more" in finding.evidence
+
+
+# ------------------------------------------------------ platform fingerprint
+
+
+def test_github_pages_is_recognised_and_not_reported_as_disclosure():
+    page = make_page(headers={"Server": "GitHub.com", "X-GitHub-Request-Id": "abc"})
+    (finding,) = checks.check_fingerprint(page)
+    assert finding.check_id == "fingerprint.hosting"
+    assert "GitHub Pages" in finding.title
+    assert finding.severity is Severity.INFO
+    assert "not, by itself" in finding.description
+    assert checks.check_disclosure(page) == []
+
+
+def test_edge_platforms_are_recognised_from_their_own_headers():
+    cloudflare = checks.check_fingerprint(make_page(headers={"CF-RAY": "8b1"}))
+    vercel = checks.check_fingerprint(make_page(headers={"Server": "Vercel"}))
+    assert cloudflare and "Cloudflare" in cloudflare[0].title
+    assert vercel and "Vercel" in vercel[0].title
+
+
+def test_an_application_banner_is_still_a_disclosure():
+    page = make_page(headers={"Server": "ScanLab/1.2"})
+    assert checks.check_fingerprint(page) == []
+    (finding,) = checks.check_disclosure(page)
+    assert finding.severity is Severity.INFO
+    assert finding.verification == "POTENTIAL"
+
+
+# ------------------------------------------------------------------ evidence
+
+
+def test_exposure_evidence_does_not_publish_the_value_it_matched():
+    target = normalize_url("https://lab.test/")
+    fetcher = FakeFetcher({"https://lab.test/.env": (200, b"APP_KEY=base64:live-value\n")})
+    findings, _errors = run(checks.probe_sensitive_paths(fetcher, target))
+    (finding,) = [item for item in findings if item.check_id == "exposure.env"]
+    assert finding.verification == "CONFIRMED"
+    assert "live-value" not in finding.evidence
+    assert "<redacted>" in finding.evidence
+    assert "not verified" in finding.impact
+
+
+def test_every_active_finding_carries_the_request_that_produced_it():
+    target = normalize_url("https://lab.test/")
+    fetcher = FakeFetcher(
+        {
+            "https://lab.test/robots.txt": (200, b"User-agent: *\nDisallow: /admin\n"),
+            "https://lab.test/.env": (200, b"DB_PASSWORD=live\n"),
+        }
+    )
+    findings, _errors = run(checks.probe_sensitive_paths(fetcher, target))
+    robots, _ = run(checks.probe_robots(fetcher, target))
+    findings.append(robots)
+    assert findings
+    assert all(finding.records for finding in findings)
+    assert all(finding.impact for finding in findings)

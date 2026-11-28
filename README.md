@@ -172,7 +172,7 @@ What the checks cover:
 | Transport | plaintext HTTP |
 | Headers | CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, framing |
 | Cookies | Secure, HttpOnly, SameSite |
-| Disclosure | `Server` / `X-Powered-By` banners, sensitive HTML comments, directory listing, `robots.txt` |
+| Disclosure | `Server` / `X-Powered-By` banners, sensitive HTML comments (classified by kind), directory listing, `robots.txt`, informational hosting-platform fingerprints |
 | Forms | password over HTTP, password in a query string, missing anti-CSRF token, autocomplete, cross-origin action |
 | Input | reflected parameter (marker with quotes and tags), database error from a single quote, path traversal for parameters named or shaped like a file path, open redirect for parameters named like a redirect target |
 | Exposure | `.git/config`, `.env`, `WEB-INF/web.xml`, `server-status`, `server-info`, `phpinfo.php`, `backup.sql`, `backup.zip`, `config.php.bak`, `web.config`, `.htaccess`, `docker-compose.yml`, `Dockerfile`, `.DS_Store` |
@@ -185,6 +185,17 @@ stay `POTENTIAL` because script execution and data access were not driven.
 Every finding carries a CVSS v3.1 base vector from a rule table, and findings
 that describe a host as a whole (missing headers, cookie flags, banners) are
 reported once per origin, not once per page.
+
+Equivalent URLs (`/path` and `/path/`, reordered query parameters, an implicit
+default port) collapse into one finding whose evidence lists every request that
+produced it, so nothing is lost by grouping. Missing headers are hardening
+observations (`POTENTIAL`): the CSP finding rises above `low` only when the same
+run reflects markup on that origin. HTML comments are classified as a TODO
+note, a debugging note, a credential reference or a credential-shaped string —
+the last is `INCONCLUSIVE`, masked in the evidence, and never treated as a live
+credential. Hosting platforms recognised from their own banner (GitHub Pages,
+Cloudflare, Vercel, Netlify, Fastly, CloudFront, S3, Heroku, Varnish) are
+reported as an informational fingerprint, not as banner disclosure.
 
 `scope add` parses the URL once and stores the explicit rule, so the config
 stays readable and diffable:

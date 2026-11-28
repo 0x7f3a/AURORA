@@ -86,7 +86,9 @@ def test_scan_reports_the_flaws_it_found_and_writes_both_formats(tmp_path, capsy
 
         assert "AURORA assessment report" in markdown
         assert "**CVSS:**" in markdown
+        assert "**Observed**" in markdown
         assert "Confirmed findings" in markdown
+        assert "INCONCLUSIVE" in markdown
         assert "FINDINGS" in text
         assert str(reports[".md"]) in output
 
@@ -237,3 +239,33 @@ def test_json_report_is_machine_readable_and_carries_scores(tmp_path, capsys):
         assert traversal["verification"] == "CONFIRMED"
         assert traversal["cvss"]["score"] == 7.5
         assert traversal["evidence"]["requests"][0]["status_code"] == 200
+
+        # Every finding must be replayable: an observation without the request
+        # that produced it is an unsupported claim.
+        assert all(finding["evidence"]["requests"] for finding in payload["findings"])
+
+        # A missing header is a certain observation whose impact was not shown.
+        headers = [
+            finding
+            for finding in payload["findings"]
+            if finding["check_id"].startswith("headers.")
+        ]
+        assert headers
+        assert all(finding["verification"] == "POTENTIAL" for finding in headers)
+        csp = next(
+            finding
+            for finding in headers
+            if finding["check_id"] == "headers.content-security-policy"
+        )
+        # The lab reflects markup on the same origin, so the CSP finding rises
+        # from the hardening default to low/medium with the evidence.
+        assert csp["severity"] in {"low", "medium"}
+        assert csp["impact"]
+
+        # Equivalent URLs must not appear twice: the crawl fetched the same
+        # pages only once, and host-wide findings are one per origin.
+        keys = [
+            (finding["check_id"], finding["title"], finding["url"])
+            for finding in payload["findings"]
+        ]
+        assert len(keys) == len(set(keys))

@@ -4,7 +4,8 @@ This file states what has been verified, what has not, and what does not exist.
 It is updated at every milestone; if a claim cannot be backed by a command that
 was executed, it does not belong in the README.
 
-Last updated: Phase 4 plus URL targets, active validation and Windows CI (`0.1.0-dev`).
+Last updated: Phase 4 plus URL targets, active validation, finding quality
+(deduplication, evidence-limited impact, fingerprints) and Windows CI (`0.1.0-dev`).
 
 ---
 
@@ -12,8 +13,8 @@ Last updated: Phase 4 plus URL targets, active validation and Windows CI (`0.1.0
 
 | Claim | Status |
 |---|---|
-| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 400 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, 400 tests, CLI smoke test | **TESTED in CI** (PR #6; 336 tests on PR #3 before the validation suite existed) |
+| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 425 tests, HTTP/HTTPS fixtures | **TESTED** |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (425 tests), CLI smoke test | **TESTED in CI** (PR #7; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
@@ -72,13 +73,27 @@ unexecuted.
   it (method, URL, status, content type, size, timing), redacted with the same
   rules as the logs; CVSS v3.1 base vectors come from a rule table keyed by check
   id and are evaluated with the specification's base equations.
+- Finding quality: canonical URL identities (`/path` and `/path/`, reordered
+  query parameters, default ports) collapse into one finding, and the evidence
+  of every occurrence is merged rather than dropped. `description` states the
+  detected condition, `impact` states only what the run supports, `confidence`
+  is the certainty of the observation and `verification` is how far the security
+  effect was demonstrated. Missing headers are `POTENTIAL` hardening
+  observations, with the CSP finding raised only when the same run demonstrates
+  an injection on that origin and the framing finding raised only when the page
+  carries a form a victim could be tricked into submitting. HTML comments are
+  classified as TODO notes, debugging notes, credential references or
+  credential-shaped strings, with the last masked and left `INCONCLUSIVE`.
+  Hosting platforms recognised from their own headers (GitHub Pages,
+  Cloudflare, Vercel, Netlify, Firebase, Fastly, CloudFront, S3, Heroku,
+  Varnish) are an informational fingerprint, not banner disclosure.
 - Reporting: Markdown, plain-text and JSON writers with severity, confidence,
   CVSS and verification per finding, grouped into confirmed and potential
   findings, plus coverage, errors, skipped URLs and limitations.
 - CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
   `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
   crawls, runs the checks, writes the report).
-- 400 automated tests on Linux.
+- 425 automated tests on Linux.
 
 ## 3. Not implemented
 
@@ -91,6 +106,12 @@ unexecuted.
 - **Discovery depth.** Links and iframe sources on the starting origin only, at
   the page cap; no JavaScript execution, no sitemap, no directory wordlist, and
   `robots.txt` entries are reported rather than crawled.
+- **Fingerprint coverage.** Only the platforms listed in
+  `aurora.assessment.fingerprint` are recognised, and only from response headers;
+  no meta tag, script path, cookie name or DNS record is inspected.
+- **Credential validity.** A credential-shaped string is reported as
+  `INCONCLUSIVE` with the value masked. AURORA does not test whether it is live,
+  and reports that limit instead of implying the credential works.
 - **Reporting.** Markdown, plain text and JSON; no HTML output and no report
   storage keyed to an assessment.
 - **Native C component.** No `CMakeLists.txt`, no C source, no loader.
@@ -123,7 +144,7 @@ unexecuted.
 ## 5. Testing gaps
 
 **Which tests skipped where.** On Linux (`os.name != "nt"`, `127.0.0.2`
-bindable) the suite reports `400 passed`, `0 skipped`. Exactly three tests can
+bindable) the suite reports `425 passed`, `0 skipped`. Exactly three tests can
 skip on other platforms, for stated reasons:
 
 | Test | Skips when | Reason |
