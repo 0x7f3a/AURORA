@@ -36,7 +36,7 @@ was actually executed, skipped, or not implemented.
 | Discovery: bounded same-origin crawl, stdlib HTML parser | IMPLEMENTED AND TESTED on Linux |
 | Baseline checks: headers, cookies, disclosure, forms, reflection, SQL errors, exposed paths | IMPLEMENTED AND TESTED on Linux |
 | Report writer: Markdown and plain text | IMPLEMENTED AND TESTED on Linux |
-| `aurora scan` (discovery → checks → report) | IMPLEMENTED AND TESTED on Linux; Windows CI pending for this phase |
+| `aurora scan` (discovery → checks → report) | IMPLEMENTED AND TESTED (Linux, and Windows CI) |
 | Exploit verification, authenticated scanning, POST requests | NOT IMPLEMENTED |
 | Native C component | NOT IMPLEMENTED (Phase 5; responsibility defined in `docs/ARCHITECTURE.md`) |
 
