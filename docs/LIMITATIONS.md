@@ -13,8 +13,7 @@ Last updated: Phase 4 plus URL targets, active validation and Windows CI (`0.1.0
 | Claim | Status |
 |---|---|
 | Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 400 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, 336 tests, CLI smoke test | **TESTED in CI** (run on PR #3, before the validation suite existed) |
-| The 400-test suite on Windows | **NOT EXECUTED** — the validation tests added after PR #3 have not run on a Windows runner yet |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, 400 tests, CLI smoke test | **TESTED in CI** (PR #6; 336 tests on PR #3 before the validation suite existed) |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
