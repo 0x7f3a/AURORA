@@ -35,6 +35,7 @@ __all__ = [
     "normalize_path_prefix",
     "normalize_url",
     "path_prefix_matches",
+    "url_origin",
 ]
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -231,6 +232,12 @@ class NormalizedURL:
 
     def __str__(self) -> str:  # pragma: no cover - convenience
         return self.to_url()
+
+
+def url_origin(raw: str) -> str:
+    """Return the canonical ``scheme://host:port`` origin of *raw*."""
+
+    return normalize_url(raw).origin
 
 
 def normalize_url(raw: str, *, base: str | None = None) -> NormalizedURL:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from aurora.assessment.models import Finding, Severity
@@ -72,10 +74,56 @@ def test_an_unknown_check_falls_back_to_its_severity_band():
 def test_exposure_checks_share_one_vector_family():
     vector, value, impact = scoring.score("exposure.git-config", Severity.HIGH)
     assert value == 7.5
-    assert "readable" in impact
+    assert "served" in impact
+    assert "not enumerated" in impact
 
 
 def test_scoring_is_idempotent():
     once = scoring.apply([_finding("xss.reflected")])
     twice = scoring.apply(once)
     assert once == twice
+
+
+def test_an_impact_the_check_proved_itself_is_not_replaced_by_the_table():
+    finding = replace(
+        _finding("exposure.env"),
+        impact="The file is served; no value was verified as live.",
+    )
+    (scored,) = scoring.apply([finding])
+    assert scored.impact == finding.impact
+
+
+def test_informational_findings_never_quote_a_score():
+    vector, value, impact = scoring.score("disclosure.server", Severity.INFO)
+    assert value == 0.0
+    assert cvss.severity_band(value) == "none"
+    assert impact
+
+
+def test_missing_csp_stays_a_hardening_observation_without_an_injection():
+    csp = _finding("headers.content-security-policy", Severity.LOW)
+    (calibrated,) = scoring.apply(scoring.calibrate([csp]))
+    assert calibrated.severity is Severity.LOW
+    assert calibrated.cvss_score == 3.1
+    assert "no injection was demonstrated" in calibrated.impact
+
+
+def test_missing_csp_rises_when_the_same_run_reflected_markup():
+    csp = _finding("headers.content-security-policy", Severity.LOW)
+    reflected = _finding("xss.reflected", Severity.MEDIUM)
+    calibrated = {finding.check_id: finding for finding in scoring.calibrate([csp, reflected])}
+    elevated = calibrated["headers.content-security-policy"]
+    assert elevated.severity is Severity.MEDIUM
+    assert elevated.cvss_score == 4.2
+    assert cvss.severity_band(elevated.cvss_score) == "medium"
+    assert "reflected" in elevated.impact
+    assert elevated.verification == "POTENTIAL"
+
+
+def test_calibration_does_not_reach_another_origin():
+    csp = _finding("headers.content-security-policy", Severity.LOW)
+    reflected = replace(_finding("xss.reflected", Severity.MEDIUM), url="https://other.test/")
+    calibrated = {
+        finding.check_id: finding for finding in scoring.calibrate([csp, reflected])
+    }
+    assert calibrated["headers.content-security-policy"].severity is Severity.LOW

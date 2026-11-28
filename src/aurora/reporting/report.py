@@ -48,8 +48,10 @@ _LIMITATIONS = (
     "injection finding reproduces a database error, an open redirect finding "
     "reproduces the Location the application issued. No data is extracted and no "
     "exploit chain is completed.",
-    "Missing-header findings are hardening observations, not exploitable defects "
-    "on their own; severity stays low or informational for that reason.",
+    "Missing-header findings are hardening observations and stay POTENTIAL: the "
+    "header's absence is certain, its impact is not. Severity rises only when "
+    "another finding from the same run supplies that impact (a reflected injection "
+    "raising the CSP finding, a password form raising the framing finding).",
     "Coverage is bounded by the page and request caps of the run, by the scope "
     "rules in config.json, and by links reachable from the target without "
     "logging in.",
@@ -77,10 +79,24 @@ def _verification_summary(result: ScanResult) -> list[tuple[str, int]]:
     return [(state, counts[state]) for state in ORDERED_VERIFICATIONS]
 
 
+_GROUP_TITLES = {
+    "CONFIRMED": "Confirmed findings",
+    "POTENTIAL": "Potential findings",
+    "INCONCLUSIVE": "Inconclusive findings",
+}
+
+
 def _groups(result: ScanResult) -> list[tuple[str, list[Finding]]]:
-    confirmed = [item for item in result.findings if item.verification == "CONFIRMED"]
-    remaining = [item for item in result.findings if item.verification != "CONFIRMED"]
-    return [("Confirmed findings", confirmed), ("Potential findings", remaining)]
+    """Split findings by verification state, strongest claim first."""
+
+    grouped: dict[str, list[Finding]] = {state: [] for state in ORDERED_VERIFICATIONS}
+    for finding in result.findings:
+        grouped.setdefault(finding.verification, []).append(finding)
+    return [
+        (_GROUP_TITLES.get(state, f"{state.title()} findings"), grouped[state])
+        for state in ORDERED_VERIFICATIONS
+        if grouped[state]
+    ]
 
 
 def _mode(result: ScanResult) -> str:
@@ -101,6 +117,8 @@ def _finding_markdown(index: int, finding: Finding) -> list[str]:
         f"- **CVSS:** {score}",
         f"- **Confidence:** {finding.confidence}",
         f"- **Verification:** {finding.verification}",
+        "",
+        "**Observed**",
         "",
         finding.description,
         "",
@@ -149,10 +167,14 @@ def render_markdown(result: ScanResult, context: ReportContext) -> str:
         lines.append(f"| {state} | {count} |")
     lines.append("")
     lines.append(
-        "CONFIRMED means this run reproduced the effect the check describes. It "
-        "does not mean the whole exploit chain was executed; where a check can "
-        "only establish a precondition (a reflected marker, a missing token) the "
-        "finding is POTENTIAL."
+        "CONFIRMED means this run demonstrated the security effect the check "
+        "describes: a file was read from outside the web root, a redirect was "
+        "issued to another origin, an exposed file was served. POTENTIAL means "
+        "the condition was observed but its impact was not demonstrated — a "
+        "missing header, a reflected marker, an absent CSRF token. INCONCLUSIVE "
+        "means something was observed that could not be settled, such as a "
+        "credential-shaped string whose validity is unverified. A confirmed "
+        "observation is therefore not automatically a confirmed vulnerability."
     )
     lines.append("")
 
@@ -204,7 +226,7 @@ def _text_finding(index: int, finding: Finding) -> list[str]:
         f"    cvss        {finding.cvss_score:.1f} {finding.cvss_vector}".rstrip(),
         f"    confidence  {finding.confidence}",
         f"    verified    {finding.verification}",
-        "    description",
+        "    observed",
     ]
     for line in finding.description.splitlines() or [""]:
         lines.append(f"      {line}")

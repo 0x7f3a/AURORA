@@ -1,10 +1,27 @@
 """Result models for an assessment run.
 
-A finding states what was observed, where, how sure the tool is, and whether it
-was *verified* or merely *possible*. Those two axes are separate on purpose: a
-reflected payload proves the application echoed markup back, it does not prove a
-browser executed anything, so the finding is ``POTENTIAL`` even when the
-reflection itself is ``CONFIRMED``.
+A finding states what was observed, where, how sure the tool is, and how far the
+security effect was validated. Those axes are separate on purpose:
+
+* ``description`` is the **detected condition** — what was seen in the response;
+* ``impact`` is what that condition means, and only what this run supports;
+* ``confidence`` is how sure the observation itself is (``low``/``medium``/
+  ``high``);
+* ``verification`` is how far the *security effect* was demonstrated:
+
+  - ``CONFIRMED`` — this run reproduced the effect the check claims (a traversal
+    read a file, the application issued an off-origin redirect, a listed file
+    was served);
+  - ``POTENTIAL`` — the condition was observed but its impact was not
+    demonstrated (a missing header, a reflected marker, an absent CSRF token);
+  - ``INCONCLUSIVE`` — something was observed that could not be attributed or
+    settled either way (a credential-shaped string whose validity is unverified).
+
+A confirmed observation is therefore not automatically a confirmed
+vulnerability: a missing header is certain, and still ``POTENTIAL``, because the
+run did not show it being used.
+
+Alongside the narrative evidence
 
 Alongside the narrative evidence, a finding may carry :class:`Evidence`
 records — the request metadata that produced it. They are structured so a JSON
@@ -24,10 +41,13 @@ if TYPE_CHECKING:  # pragma: no cover - import for annotations only
     from aurora.net.result import FetchResult
 
 __all__ = [
+    "CONFIRMED",
     "Evidence",
     "Finding",
+    "INCONCLUSIVE",
     "ORDERED_SEVERITIES",
     "ORDERED_VERIFICATIONS",
+    "POTENTIAL",
     "ScanResult",
     "Severity",
     "count_by_severity",
@@ -64,9 +84,13 @@ ORDERED_SEVERITIES: tuple[Severity, ...] = (
     Severity.INFO,
 )
 
-#: How a finding may be stated: proved by this run, still a hypothesis, or not
-#: settled either way. A report groups by this, not by severity.
-ORDERED_VERIFICATIONS: tuple[str, ...] = ("CONFIRMED", "POTENTIAL", "INCONCLUSIVE")
+#: How the security effect in a finding was validated by this run.
+CONFIRMED = "CONFIRMED"
+POTENTIAL = "POTENTIAL"
+INCONCLUSIVE = "INCONCLUSIVE"
+
+#: Report order, strongest claim first. A report groups by this, not by severity.
+ORDERED_VERIFICATIONS: tuple[str, ...] = (CONFIRMED, POTENTIAL, INCONCLUSIVE)
 
 _CLIP = 320
 
@@ -143,7 +167,9 @@ class Finding:
     evidence: str
     remediation: str
     confidence: str = "high"
-    verification: str = "CONFIRMED"
+    #: Defaults to the weaker claim: a check that forgets to state its
+    #: verification must not silently present itself as proved.
+    verification: str = POTENTIAL
     impact: str = ""
     cvss_vector: str = ""
     cvss_score: float = 0.0

@@ -11,7 +11,12 @@ Two kinds of check live here:
 
 Every check returns a :class:`Finding` with an explicit severity, confidence and
 verification state so the report can distinguish "the header is absent" from
-"this looks like an injection point but we did not exploit it".
+"this looks like an injection point but we did not exploit it". The three are
+kept apart on purpose: `description` states the condition that was seen,
+`impact` states only what this run supports, `confidence` is how sure the
+observation is, and `verification` is how far the security effect was
+demonstrated. A missing header is a certain observation and still `POTENTIAL`,
+because the run did not show it being used.
 
 Scope, budget and rate limits are not enforced here: the checks go through
 :class:`aurora.net.protocol.HttpFetcher`, which is the enforcing transport.
@@ -21,8 +26,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode
 
+from aurora.assessment.fingerprint import identify as identify_platform
+from aurora.assessment.fingerprint import platform_banner
 from aurora.assessment.models import Evidence, Finding, Severity
 from aurora.discovery.crawler import Page
 from aurora.errors import AuroraError
@@ -34,12 +42,17 @@ from aurora.scope.urls import NormalizedURL, normalize_url
 
 __all__ = [
     "SENSITIVE_PATHS",
+    "CommentClassification",
+    "SensitivePath",
     "check_comments",
     "check_cookies",
+    "check_directory_listing",
     "check_disclosure",
+    "check_fingerprint",
     "check_forms",
     "check_security_headers",
     "check_transport",
+    "classify_comment",
     "parameter_kind",
     "probe_open_redirect",
     "probe_path_traversal",
@@ -51,194 +64,286 @@ __all__ = [
 ]
 
 _VERSION = re.compile(r"\d+\.\d+")
-_COMMENT_KEYWORDS = re.compile(
-    r"\b(password|passwd|pwd|secret|api[_-]?key|private[_-]?key|token|"
-    r"todo|fixme|hack|internal|debug|deprecated|credential)s?\b",
+
+#: Comment classification. The kinds are ordered from strongest to weakest and
+#: the first that matches wins: a comment that carries a credential-shaped
+#: value is a secret finding, not also a TODO finding.
+_COMMENT_CREDENTIAL = re.compile(
+    r"\b(password|passwd|pwd|secret|api[_-]?key|private[_-]?key|access[_-]?key|"
+    r"credential)s?\b",
     re.IGNORECASE,
 )
+_COMMENT_TOKEN = re.compile(r"\b(token|bearer|jwt|session id)\b", re.IGNORECASE)
+_COMMENT_DEBUG = re.compile(
+    r"\b(hack|debug|deprecated|legacy|temporary|workaround|backdoor|internal|"
+    r"staging|disable[ds]?)\b",
+    re.IGNORECASE,
+)
+_COMMENT_TODO = re.compile(r"\b(todo|fixme|xxx)\b", re.IGNORECASE)
+
+#: Values that match the shape of an assignment but are plainly not secrets.
+_PLACEHOLDER = re.compile(
+    r"(?i)^(?:x{3,}|\*{3,}|\.{3,}|<[^>]*>|\$\{[^}]*\}|%[A-Za-z_]+%|changeme|"
+    r"change[-_ ]?me|example|placeholder|redacted|todo|your[-_ ]?\w+|none|null|"
+    r"true|false|secret|password)$"
+)
+
+#: Shapes that are worth flagging inside a comment even without a keyword.
+_SECRET_SHAPES: tuple[tuple[str, re.Pattern[str], int | None], ...] = (
+    ("a private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), None),
+    ("an AWS access key id", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), None),
+    ("a GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), None),
+    ("a Slack token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), None),
+    ("a bearer token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"), None),
+    (
+        "a credential assignment",
+        re.compile(
+            r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|"
+            r"token)\b\s*[:=]\s*[\"']?([^\s\"'<>]{6,})"
+        ),
+        1,
+    ),
+)
+
 _SESSION_COOKIE = re.compile(
     r"(sess|sid|auth|token|jwt|login|remember|user)", re.IGNORECASE
 )
 
-#: (header, severity, title, why it matters, how to fix it)
-_HEADER_CHECKS: tuple[tuple[str, Severity, str, str, str], ...] = (
+#: (header, severity, title, condition, impact, remediation)
+#:
+#: Only the Content-Security-Policy absence starts at ``low``: it is the one
+#: header whose absence is a control over exploitation rather than a hygiene
+#: preference. The rest are informational hardening observations, and
+#: :func:`aurora.verification.scoring.calibrate` raises the CSP one when the run
+#: also demonstrates an injection point. Assigning every missing header the same
+#: severity would make the report's ranking meaningless.
+_HEADER_CHECKS: tuple[tuple[str, Severity, str, str, str, str], ...] = (
     (
         "content-security-policy",
         Severity.LOW,
         "Content-Security-Policy is not set",
-        "Without a CSP the browser applies no restriction to the scripts, styles "
-        "and frames a page may load, so any markup that reaches the page executes "
-        "with the application's privileges.",
+        "The response carries no Content-Security-Policy, so the browser applies "
+        "no restriction to the scripts, styles and frames the page may load.",
+        "Without an injection point this gap has no demonstrated effect: the run "
+        "did not execute script or show markup reaching the page.",
         "Send a Content-Security-Policy that forbids inline script, restricts "
         "script-src and object-src to trusted origins, and sets frame-ancestors.",
     ),
     (
         "strict-transport-security",
-        Severity.LOW,
+        Severity.INFO,
         "Strict-Transport-Security is not set",
-        "Without HSTS a browser will still attempt plain HTTP to this host, which "
-        "allows an attacker on the network to downgrade or intercept the session.",
+        "The HTTPS response carries no Strict-Transport-Security header, so a "
+        "browser will still attempt plain HTTP to this host on a later visit.",
+        "Exploiting this needs an attacker on the network path and a first "
+        "plaintext request; neither was demonstrated.",
         "Send Strict-Transport-Security on every HTTPS response, for example "
         "'max-age=31536000; includeSubDomains'.",
     ),
     (
         "x-content-type-options",
-        Severity.LOW,
+        Severity.INFO,
         "X-Content-Type-Options is not set",
-        "Without 'nosniff' some browsers second-guess the declared Content-Type, "
-        "which can turn an uploaded or reflected file into executable markup.",
+        "The response does not set 'X-Content-Type-Options: nosniff', so some "
+        "browsers may second-guess the declared Content-Type.",
+        "Mattering requires a response whose declared type is wrong and a "
+        "browser that sniffs it; no such response was shown.",
         "Send 'X-Content-Type-Options: nosniff'.",
     ),
     (
         "referrer-policy",
         Severity.INFO,
         "Referrer-Policy is not set",
-        "The default referrer behaviour leaks full URLs — including tokens in "
-        "query strings — to third-party sites the page links to.",
+        "No Referrer-Policy is set, so the browser's default decides how much of "
+        "this page's URL is sent to sites it links to.",
+        "No URL carrying a token was shown being leaked to a third party; the "
+        "leak is a possibility created by the default, not an observed event.",
         "Send 'Referrer-Policy: strict-origin-when-cross-origin' or stricter.",
     ),
     (
         "permissions-policy",
         Severity.INFO,
         "Permissions-Policy is not set",
-        "Browser features such as camera, microphone and geolocation are not "
-        "restricted, so embedded content inherits access to them.",
+        "No Permissions-Policy is set, so browser features such as camera, "
+        "microphone and geolocation are not restricted by the response.",
+        "No page was shown embedding this content and reaching one of those "
+        "features; the gap is a missing restriction, not a demonstrated use.",
         "Send a Permissions-Policy that disables features the application does "
         "not use.",
     ),
 )
 
-#: (path, needles, title, severity, description, remediation)
-SENSITIVE_PATHS: tuple[tuple[str, tuple[str, ...], str, Severity, str, str], ...] = (
-    (
-        "/.git/config",
-        ("[core]",),
-        "Git repository metadata is served",
-        Severity.HIGH,
-        "The .git directory is reachable over HTTP. Its configuration, refs and "
-        "objects usually allow the full source history — including secrets that "
-        "were removed from the working tree — to be reconstructed.",
-        "Serve 404 for dotfiles and .git at the web server, and deploy from an "
-        "exported artefact rather than a checked-out repository.",
+
+@dataclass(frozen=True, slots=True)
+class SensitivePath:
+    """One conventionally sensitive path, and what proves it was served."""
+
+    path: str
+    needles: tuple[str, ...]
+    title: str
+    severity: Severity
+    description: str
+    impact: str
+    remediation: str
+
+
+#: Each entry states what was matched and stops the impact sentence where the
+#: evidence stops: the file was served, and no value from it was used.
+SENSITIVE_PATHS: tuple[SensitivePath, ...] = (
+    SensitivePath(
+        path="/.git/config",
+        needles=("[core]",),
+        title="Git repository metadata is served",
+        severity=Severity.HIGH,
+        description="The .git directory is reachable over HTTP and the repository "
+        "configuration was returned.",
+        impact="Repository metadata is public. Reconstructing history, or recovering "
+        "a secret removed from the working tree, needs requests this run did not "
+        "send; only the exposure of the configuration is established.",
+        remediation="Serve 404 for dotfiles and .git at the web server, and deploy "
+        "from an exported artefact rather than a checked-out repository.",
     ),
-    (
-        "/.env",
-        ("APP_KEY=", "DB_PASSWORD=", "SECRET_KEY=", "DATABASE_URL="),
-        "Environment file is served",
-        Severity.HIGH,
-        "A .env file was returned. These files typically contain database "
-        "credentials, application keys and third-party API tokens.",
-        "Block dotfiles at the web server, keep .env outside the document root, "
-        "and rotate every value it contained.",
+    SensitivePath(
+        path="/.env",
+        needles=("APP_KEY=", "DB_PASSWORD=", "SECRET_KEY=", "DATABASE_URL="),
+        title="Environment file is served",
+        severity=Severity.HIGH,
+        description="A .env file was returned and matched a configuration "
+        "assignment such as APP_KEY= or DB_PASSWORD=.",
+        impact="The file is served anonymously and its names are the ones that "
+        "carry credentials. No value was used, and whether any value is live was "
+        "not verified.",
+        remediation="Block dotfiles at the web server, keep .env outside the "
+        "document root, and rotate every value it contained.",
     ),
-    (
-        "/WEB-INF/web.xml",
-        ("<web-app",),
-        "Java web application descriptor is exposed",
-        Severity.HIGH,
-        "WEB-INF/web.xml was returned, exposing servlet mappings and often "
-        "database or authentication configuration.",
-        "Restrict WEB-INF in the servlet container and confirm it returns 404.",
+    SensitivePath(
+        path="/WEB-INF/web.xml",
+        needles=("<web-app",),
+        title="Java web application descriptor is exposed",
+        severity=Severity.HIGH,
+        description="WEB-INF/web.xml was returned, exposing the servlet "
+        "deployment descriptor.",
+        impact="The descriptor is readable and maps the application's servlets. "
+        "No configuration value from it was extracted or used.",
+        remediation="Restrict WEB-INF in the servlet container and confirm it "
+        "returns 404.",
     ),
-    (
-        "/server-status",
-        ("Apache Server Status",),
-        "Apache server-status is publicly reachable",
-        Severity.HIGH,
-        "mod_status exposes current requests, client addresses and the URLs being "
-        "served, which leaks sessions and internal paths.",
-        "Restrict /server-status to localhost or remove mod_status.",
+    SensitivePath(
+        path="/server-status",
+        needles=("Apache Server Status",),
+        title="Apache server-status is publicly reachable",
+        severity=Severity.HIGH,
+        description="mod_status is publicly reachable and returned its status "
+        "page.",
+        impact="Current requests, client addresses and served URLs are readable. "
+        "This run fetched the page once and did not extract session data from it.",
+        remediation="Restrict /server-status to localhost or remove mod_status.",
     ),
-    (
-        "/server-info",
-        ("Apache Server Information",),
-        "Apache server-info is publicly reachable",
-        Severity.HIGH,
-        "mod_info publishes the full server configuration, including module "
-        "versions that map directly onto known exploits.",
-        "Restrict /server-info to localhost or remove mod_info.",
+    SensitivePath(
+        path="/server-info",
+        needles=("Apache Server Information",),
+        title="Apache server-info is publicly reachable",
+        severity=Severity.HIGH,
+        description="mod_info is publicly reachable and returned the server "
+        "information page.",
+        impact="Module names and versions are disclosed. No exploit for any listed "
+        "module was attempted.",
+        remediation="Restrict /server-info to localhost or remove mod_info.",
     ),
-    (
-        "/phpinfo.php",
-        ("PHP Version",),
-        "phpinfo() output is publicly reachable",
-        Severity.HIGH,
-        "A phpinfo page discloses the PHP build, loaded extensions, ini paths, "
-        "environment variables and often credentials.",
-        "Delete the phpinfo script from production.",
+    SensitivePath(
+        path="/phpinfo.php",
+        needles=("PHP Version",),
+        title="phpinfo() output is publicly reachable",
+        severity=Severity.HIGH,
+        description="A phpinfo() page was returned.",
+        impact="The PHP build, loaded extensions and configuration are readable. "
+        "No credential or environment value was extracted by this run.",
+        remediation="Delete the phpinfo script from production.",
     ),
-    (
-        "/backup.sql",
-        ("CREATE TABLE", "INSERT INTO"),
-        "SQL backup file is downloadable",
-        Severity.HIGH,
-        "A database dump was returned. Dumps contain the full schema and data, "
-        "usually including password hashes and personal data.",
-        "Remove backups from the document root and store them outside it.",
+    SensitivePath(
+        path="/backup.sql",
+        needles=("CREATE TABLE", "INSERT INTO"),
+        title="SQL backup file is downloadable",
+        severity=Severity.HIGH,
+        description="A SQL dump was returned and matched a table definition or "
+        "insert statement.",
+        impact="Schema and data are downloadable. The dump was not enumerated; the "
+        "match shows the file is served, not what it contains.",
+        remediation="Remove backups from the document root and store them outside "
+        "it.",
     ),
-    (
-        "/backup.zip",
-        ("PK\x03\x04",),
-        "Archive backup is downloadable",
-        Severity.HIGH,
-        "A ZIP archive was returned from a predictable backup name. Such archives "
-        "usually contain source code, configuration and data.",
-        "Remove backups from the document root and store them outside it.",
+    SensitivePath(
+        path="/backup.zip",
+        needles=("PK\x03\x04",),
+        title="Archive backup is downloadable",
+        severity=Severity.HIGH,
+        description="A ZIP archive was returned from a predictable backup name.",
+        impact="The archive is downloadable. Its contents were not extracted, so "
+        "what it holds is not established by this run.",
+        remediation="Remove backups from the document root and store them outside "
+        "it.",
     ),
-    (
-        "/config.php.bak",
-        ("<?php",),
-        "Editor backup of a configuration file is served",
-        Severity.HIGH,
-        "A .bak copy of a PHP configuration file was returned. Source backups are "
-        "not executed, so they disclose credentials verbatim.",
-        "Remove backup files from the document root and forbid *.bak/*.old/*~ at "
-        "the web server.",
+    SensitivePath(
+        path="/config.php.bak",
+        needles=("<?php",),
+        title="Editor backup of a configuration file is served",
+        severity=Severity.HIGH,
+        description="A .bak copy of a PHP configuration file was returned as "
+        "source.",
+        impact="Source backups are served verbatim and commonly contain "
+        "credentials. No value from the file was extracted or used.",
+        remediation="Remove backup files from the document root and forbid "
+        "*.bak/*.old/*~ at the web server.",
     ),
-    (
-        "/web.config",
-        ("<configuration",),
-        "ASP.NET web.config is served",
-        Severity.MEDIUM,
-        "web.config was returned, exposing connection strings and application "
-        "settings.",
-        "Block web.config at the web server.",
+    SensitivePath(
+        path="/web.config",
+        needles=("<configuration",),
+        title="ASP.NET web.config is served",
+        severity=Severity.MEDIUM,
+        description="ASP.NET web.config was returned.",
+        impact="Connection strings and application settings may be exposed; only "
+        "the configuration marker was confirmed.",
+        remediation="Block web.config at the web server.",
     ),
-    (
-        "/.htaccess",
-        ("<IfModule", "RewriteEngine"),
-        ".htaccess is served",
-        Severity.MEDIUM,
-        "The Apache access-control file was returned, disclosing rewrite rules, "
-        "protected paths and authentication configuration.",
-        "Deny access to .ht* files at the web server.",
+    SensitivePath(
+        path="/.htaccess",
+        needles=("<IfModule", "RewriteEngine"),
+        title=".htaccess is served",
+        severity=Severity.MEDIUM,
+        description="The Apache access-control file was returned.",
+        impact="Rewrite rules, protected paths and authentication configuration are "
+        "disclosed. Nothing in it was used to bypass access control.",
+        remediation="Deny access to .ht* files at the web server.",
     ),
-    (
-        "/docker-compose.yml",
-        ("services:",),
-        "docker-compose.yml is served",
-        Severity.MEDIUM,
-        "The compose file was returned, disclosing service topology, image "
-        "versions and environment variables.",
-        "Keep deployment manifests outside the document root.",
+    SensitivePath(
+        path="/docker-compose.yml",
+        needles=("services:",),
+        title="docker-compose.yml is served",
+        severity=Severity.MEDIUM,
+        description="The compose file was returned.",
+        impact="Service topology, image versions and environment variable names are "
+        "disclosed. No container was contacted.",
+        remediation="Keep deployment manifests outside the document root.",
     ),
-    (
-        "/Dockerfile",
-        ("FROM ",),
-        "Dockerfile is served",
-        Severity.LOW,
-        "The Dockerfile was returned, disclosing base image versions and build "
-        "steps that help an attacker target known vulnerabilities.",
-        "Keep build files outside the document root.",
+    SensitivePath(
+        path="/Dockerfile",
+        needles=("FROM ",),
+        title="Dockerfile is served",
+        severity=Severity.LOW,
+        description="The Dockerfile was returned.",
+        impact="Base image versions and build steps are disclosed. That assists "
+        "targeting known issues; none was tested.",
+        remediation="Keep build files outside the document root.",
     ),
-    (
-        "/.DS_Store",
-        ("Bud1",),
-        "macOS .DS_Store is served",
-        Severity.LOW,
-        "A Finder metadata file was returned. It lists the directory's file names, "
-        "which helps enumerate content that is otherwise unlinked.",
-        "Block .DS_Store at the web server and stop committing it.",
+    SensitivePath(
+        path="/.DS_Store",
+        needles=("Bud1",),
+        title="macOS .DS_Store is served",
+        severity=Severity.LOW,
+        description="A Finder metadata file was returned.",
+        impact="File names from this directory are listed. The listed files were "
+        "not requested.",
+        remediation="Block .DS_Store at the web server and stop committing it.",
     ),
 )
 
@@ -308,7 +413,8 @@ def _finding(
     remediation: str,
     *,
     confidence: str = "high",
-    verification: str = "CONFIRMED",
+    verification: str = "POTENTIAL",
+    impact: str = "",
     records: tuple[Evidence, ...] = (),
 ) -> Finding:
     return Finding(
@@ -321,6 +427,7 @@ def _finding(
         remediation=remediation,
         confidence=confidence,
         verification=verification,
+        impact=impact,
         records=records,
     )
 
@@ -339,16 +446,48 @@ def _snippet(text: str, needle: str, *, width: int = 160) -> str:
     return text[start : start + width]
 
 
+#: ``KEY=value`` pairs whose key names a credential. A report quotes the
+#: signature that matched, never the value behind it.
+_SENSITIVE_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Za-z0-9_.]*(?:key|password|passwd|pwd|secret|token|credential|dsn|"
+    r"url)[A-Za-z0-9_.]*)\s*[:=]\s*([^\s&;\"'<>]{3,})"
+)
+
+
+def _masked_snippet(text: str, needle: str, *, width: int = 160) -> str:
+    """A snippet around *needle* with credential values replaced.
+
+    The evidence that matters is that the signature matched, not the secret
+    itself. Masking on the same principle as cookie evidence keeps the report
+    from becoming the place a credential is published.
+    """
+
+    snippet = redact_text(_snippet(text, needle, width=width))
+    return _SENSITIVE_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=<redacted>", snippet)
+
+
 # ---------------------------------------------------------------- passive
 
 
 def check_security_headers(page: Page) -> list[Finding]:
-    """Report missing browser-hardening headers on one page."""
+    """Report missing browser-hardening headers on one page.
+
+    The default is an informational hardening observation, because a header is
+    absent whatever else is true of the application. Two exceptions are driven
+    by evidence on the page rather than by the header's reputation: framing is
+    raised to ``low`` when the page carries a form a victim could be tricked
+    into submitting, and CSP is raised by
+    :func:`aurora.verification.scoring.calibrate` when the same run demonstrates
+    an injection point on this origin.
+    """
 
     headers = _lower(page.headers)
     present = set(headers)
+    interactive = any(
+        form.has_password or form.method == "post" for form in page.document.forms
+    )
     findings: list[Finding] = []
-    for header, severity, title, why, fix in _HEADER_CHECKS:
+    for header, severity, title, condition, impact, fix in _HEADER_CHECKS:
         if header == "strict-transport-security" and not page.url.startswith("https://"):
             continue
         if header in present:
@@ -361,10 +500,13 @@ def check_security_headers(page: Page) -> list[Finding]:
                 title,
                 severity,
                 page.url,
-                why,
+                condition,
                 f"GET {page.url} → {page.status_code}; response headers do not "
                 f"include {header}.",
                 fix,
+                confidence="high",
+                verification="POTENTIAL",
+                impact=impact,
             )
         )
     # Clickjacking is only covered when neither legacy header nor CSP sets it.
@@ -374,15 +516,24 @@ def check_security_headers(page: Page) -> list[Finding]:
             _finding(
                 "headers.clickjacking",
                 "Framing is not restricted (no X-Frame-Options, no CSP frame-ancestors)",
-                Severity.LOW,
+                Severity.LOW if interactive else Severity.INFO,
                 page.url,
-                "The page can be embedded in a frame on any origin, which allows "
-                "clickjacking: invisible frames placed over attacker content make "
-                "the user click controls they cannot see.",
+                "The page can be embedded in a frame on any origin: the response "
+                "sets neither X-Frame-Options nor a CSP frame-ancestors directive.",
                 f"GET {page.url} → no X-Frame-Options header and no frame-ancestors "
                 "directive in Content-Security-Policy.",
                 "Send 'X-Frame-Options: DENY' (or SAMEORIGIN) and add "
                 "frame-ancestors to the CSP.",
+                confidence="high",
+                verification="POTENTIAL",
+                impact=(
+                    "This page carries a form a victim could be tricked into "
+                    "submitting while it is framed, so the framing permission has a "
+                    "plausible target. No clickjacking overlay was built by this run."
+                    if interactive
+                    else "The framing permission is a missing restriction. This page "
+                    "has no form a framed overlay could reach, so no effect was shown."
+                ),
             )
         )
     return findings
@@ -457,13 +608,20 @@ def check_cookies(page: Page) -> list[Finding]:
 
 
 def check_disclosure(page: Page) -> list[Finding]:
-    """Report server software and version disclosure."""
+    """Report server software and version disclosure.
+
+    A shared hosting platform's own banner is not reported here: it is the same
+    for every site on the platform and says nothing about this application, so
+    it belongs in :func:`check_fingerprint` as context instead.
+    """
 
     findings: list[Finding] = []
     headers = _lower(page.headers)
     for header in ("server", "x-powered-by", "x-aspnet-version", "x-generator"):
         value = headers.get(header)
         if not value:
+            continue
+        if platform_banner(header, value) is not None:
             continue
         versioned = bool(_VERSION.search(value))
         findings.append(
@@ -473,38 +631,191 @@ def check_disclosure(page: Page) -> list[Finding]:
                 + (" and version" if versioned else ""),
                 Severity.INFO,
                 page.url,
-                "Banner disclosure tells an attacker which product and version to "
-                "look up, removing the reconnaissance step from an attack."
-                + (" " if versioned else ""),
+                "The response names the software that produced it"
+                + (
+                    ", including a version number"
+                    if versioned
+                    else " without a version number"
+                )
+                + ". That shortens an attacker's reconnaissance.",
                 f"{header}: {value}",
                 f"Remove or generalise the {header} header at the web server.",
+                confidence="high",
+                verification="POTENTIAL",
+                impact="Reconnaissance assistance only. Whether the identified "
+                "software is affected by a known vulnerability was not tested.",
             )
         )
     return findings
 
 
+def check_fingerprint(page: Page) -> list[Finding]:
+    """Record a recognised hosting platform as context, not as a weakness.
+
+    The header values here are added by the platform for every customer, so
+    their presence is not a defect in the application. Reporting it keeps the
+    report accurate about what is answering, and keeps the disclosure check from
+    counting a shared banner as a leak.
+    """
+
+    found = identify_platform(page.headers)
+    if found is None:
+        return []
+    return [
+        _finding(
+            "fingerprint.hosting",
+            f"Hosting platform recognised: {found.platform}",
+            Severity.INFO,
+            page.url,
+            f"The response carries a header this tool associates with "
+            f"{found.platform}. {found.note} Platform identification is context "
+            "for the rest of the report and is not, by itself, a security "
+            "weakness.",
+            f"{found.header}: {found.value}",
+            "No action required for the fingerprint itself. Review the platform's "
+            "security settings if the site relies on it for TLS or access control.",
+            confidence="high",
+            verification="POTENTIAL",
+            impact="No impact is claimed: the banner is published by the hosting "
+            "provider and is shared by every site it serves.",
+        )
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class CommentClassification:
+    """One HTML comment, classified, with any credential-shaped value masked."""
+
+    kind: str
+    label: str
+    text: str
+
+
+#: kind -> (title, severity, confidence, verification, description, impact)
+_COMMENT_RULES: dict[str, tuple[str, Severity, str, str, str, str]] = {
+    "secret": (
+        "HTML comment contains a credential-shaped string",
+        Severity.MEDIUM,
+        "medium",
+        "INCONCLUSIVE",
+        "A comment shipped to every visitor contains a string shaped like {label}. "
+        "Anyone who loads the page can read it. Whether it is a live credential "
+        "was not verified, and this tool does not use credentials to find out.",
+        "If the value is live, whoever reads the page holds it. Validity is "
+        "unverified, so the finding states a published credential-shaped string, "
+        "not a compromised account.",
+    ),
+    "credential": (
+        "HTML comment references a credential",
+        Severity.LOW,
+        "low",
+        "POTENTIAL",
+        "The comment mentions {label} but shows no value that looks like one. A "
+        "credential word in a comment is a pointer, not a leak.",
+        "An attacker reading the page learns where credentials are handled. No "
+        "credential value was shown.",
+    ),
+    "debug": (
+        "HTML comment contains a debugging or internal note",
+        Severity.LOW,
+        "medium",
+        "POTENTIAL",
+        "The comment mentions {label} and describes internal behaviour that was "
+        "shipped to visitors.",
+        "The note tells a reader something about the internals. No endpoint named "
+        "by it was requested, and no access control was tested.",
+    ),
+    "todo": (
+        "HTML comment contains a TODO note",
+        Severity.INFO,
+        "low",
+        "POTENTIAL",
+        "The comment contains the task marker {label}, which is development "
+        "residue rather than a secret.",
+        "A task marker discloses no secret and exposes no endpoint by itself.",
+    ),
+}
+
+
+def _secret_shape(text: str) -> tuple[str, str] | None:
+    """Return the shape label and the value to mask, or ``None``.
+
+    A placeholder (``changeme``, ``xxx``, ``${DB_PASSWORD}``) matches the shape
+    of an assignment but is not evidence of a secret, so it is excluded here
+    instead of being reported and argued about later.
+    """
+
+    for label, pattern, group in _SECRET_SHAPES:
+        for match in pattern.finditer(text):
+            value = match.group(group) if group is not None else match.group(0)
+            if group is not None and _PLACEHOLDER.match(value.strip("\"'").strip()):
+                continue
+            return label, value
+    return None
+
+
+def classify_comment(text: str) -> CommentClassification | None:
+    """Classify one comment; return ``None`` when it is ordinary prose.
+
+    The order is the point. A credential-shaped value is reported as an exposed
+    secret, a credential word with no value as a reference, an internal or
+    debugging note as such, and only then an ordinary TODO. Each kind carries
+    its own severity and confidence, so a TODO and a leaked key no longer
+    produce the same finding with the same weight.
+    """
+
+    shape = _secret_shape(text)
+    if shape is not None:
+        label, value = shape
+        masked = text.replace(value, "<redacted>") if value else text
+        return CommentClassification("secret", label, masked)
+    credential = _COMMENT_CREDENTIAL.search(text) or _COMMENT_TOKEN.search(text)
+    if credential is not None:
+        return CommentClassification("credential", f"'{credential.group(0).lower()}'", text)
+    debug = _COMMENT_DEBUG.search(text)
+    if debug is not None:
+        return CommentClassification("debug", f"'{debug.group(0).lower()}'", text)
+    todo = _COMMENT_TODO.search(text)
+    if todo is not None:
+        return CommentClassification("todo", f"'{todo.group(0).lower()}'", text)
+    return None
+
+
 def check_comments(page: Page) -> list[Finding]:
-    """Report HTML comments that look like leaked implementation notes."""
+    """Report HTML comments by kind, one finding per kind per page.
+
+    Several TODOs in one template are one observation, not four; grouping them
+    keeps the report readable without dropping any of the comments, which are
+    all listed in the evidence.
+    """
+
+    grouped: dict[str, list[CommentClassification]] = {}
+    for comment in page.document.comments:
+        classified = classify_comment(comment)
+        if classified is None:
+            continue
+        grouped.setdefault(classified.kind, []).append(classified)
 
     findings: list[Finding] = []
-    for comment in page.document.comments:
-        match = _COMMENT_KEYWORDS.search(comment)
-        if not match:
-            continue
+    for kind, items in grouped.items():
+        title, severity, confidence, verification, description, impact = _COMMENT_RULES[kind]
+        shown = [" ".join(item.text.split())[:160] for item in items[:3]]
+        evidence = " | ".join(shown)
+        if len(items) > len(shown):
+            evidence += f" (+{len(items) - len(shown)} more of this kind)"
         findings.append(
             _finding(
                 "content.sensitive-comment",
-                f"HTML comment mentions '{match.group(0).lower()}'",
-                Severity.INFO,
+                title,
+                severity,
                 page.url,
-                "Comments are shipped to every visitor. Notes about credentials, "
-                "internal hosts or unfinished access control tell an attacker where "
-                "to look next.",
-                " ".join(comment.split())[:220],
+                description.format(label=items[0].label),
+                evidence,
                 "Strip comments from production HTML, or keep them out of templates "
                 "that render for anonymous users.",
-                confidence="medium",
-                verification="POTENTIAL",
+                confidence=confidence,
+                verification=verification,
+                impact=impact,
             )
         )
     return findings
@@ -519,11 +830,15 @@ def check_directory_listing(page: Page) -> list[Finding]:
             "Directory listing is enabled",
             Severity.MEDIUM,
             page.url,
-            "The server returns a browsable index of this directory, which exposes "
-            "files that are not linked from anywhere else.",
+            "The server returns a browsable index of this directory rather than a "
+            "page of its own.",
             f"GET {page.url} → {page.status_code}, title {page.document.title!r}.",
             "Disable automatic directory indexes ('Options -Indexes' in Apache, "
             "'autoindex off' in nginx).",
+            verification="CONFIRMED",
+            impact="Files that are not linked elsewhere appear in the listing and "
+            "can be requested by name. The listed files were not fetched by this "
+            "run.",
         )
     ]
 
@@ -542,6 +857,7 @@ def check_transport(page: Page) -> list[Finding]:
             f"GET {page.url} → scheme is http.",
             "Serve the application over HTTPS only, redirect HTTP to HTTPS, and "
             "mark cookies Secure.",
+            verification="CONFIRMED",
         )
     ]
 
@@ -572,6 +888,7 @@ def check_forms(page: Page) -> list[Finding]:
                         "an input of type=password and the page was served over HTTP.",
                         "Serve the login form over HTTPS and redirect HTTP requests "
                         "to it.",
+                        verification="CONFIRMED",
                     )
                 )
             if form.method == "get":
@@ -781,8 +1098,8 @@ async def probe_sensitive_paths(
 
     findings: list[Finding] = []
     errors: list[str] = []
-    for path, needles, title, severity, description, remediation in SENSITIVE_PATHS:
-        probe_url = _probe_url(target, path)
+    for entry in SENSITIVE_PATHS:
+        probe_url = _probe_url(target, entry.path)
         try:
             response = await fetcher.fetch(probe_url.to_url())
         except AuroraError as exc:
@@ -791,19 +1108,21 @@ async def probe_sensitive_paths(
         if response.status_code != 200:
             continue
         body = response.body.decode("latin-1", "replace")
-        matched = next((needle for needle in needles if needle in body), None)
+        matched = next((needle for needle in entry.needles if needle in body), None)
         if matched is None:
             continue
         findings.append(
             _finding(
-                f"exposure.{re.sub(r'[^a-z0-9]+', '-', path.lower()).strip('-')}",
-                title,
-                severity,
+                f"exposure.{re.sub(r'[^a-z0-9]+', '-', entry.path.lower()).strip('-')}",
+                entry.title,
+                entry.severity,
                 probe_url.to_url(),
-                description,
-                f"GET {probe_url.to_url()} → 200, body contains "
-                f"{matched!r}: " + _snippet(body, matched),
-                remediation,
+                entry.description,
+                f"GET {probe_url.to_url()} → 200, body matches this check's "
+                f"signature {matched!r}: " + _masked_snippet(body, matched),
+                entry.remediation,
+                verification="CONFIRMED",
+                impact=entry.impact,
                 records=(_record("probe", response, f"body contains {matched!r}"),),
             )
         )
@@ -842,6 +1161,11 @@ async def probe_robots(
             "Entries: " + "; ".join(entries[:10]),
             "Keep sensitive paths out of robots.txt; rely on authentication and "
             "return 404 rather than advertising them.",
+            verification="POTENTIAL",
+            impact="The entries advertise paths worth looking at. They were not "
+            "crawled, and whether they are reachable without authentication was "
+            "not tested.",
+            records=(_record("probe", response, "robots.txt lists Disallow/Allow entries"),),
         ),
         [],
     )
@@ -911,6 +1235,7 @@ async def probe_path_traversal(
         "Resolve the requested name against a fixed base directory, reject any "
         "value containing traversal, a separator or an absolute path, and serve "
         "files by identifier rather than by user-supplied path.",
+        verification="CONFIRMED",
         records=(_record("probe", response, f"{marker!r}: {snippet}"),),
     )
 
@@ -954,6 +1279,7 @@ async def probe_open_redirect(
             "Only allow relative paths or an explicit allow-list of destinations, "
             "and never take a redirect target straight from a parameter.",
             confidence="high",
+            verification="CONFIRMED",
             records=(
                 Evidence(
                     label="probe",

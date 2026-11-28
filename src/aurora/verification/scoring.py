@@ -4,19 +4,27 @@ Keeping this in a single table rather than inline in each check has two
 effects. The numbers can be reviewed and argued about without reading the
 probes, and a check cannot quietly pick a flattering vector for itself.
 
-A check that has no entry falls back to a vector chosen for its severity band,
-which is deliberately conservative: a missing header is not worth dressing up
-as a remote code execution because the page happened to be interesting.
+Severity is not assigned by a check in this module: the table supplies the
+vector, and :func:`calibrate` raises a hardening observation only when another
+finding from the same run supplies the impact it was missing. A missing header
+stays an informational or low observation unless the application was *shown*
+doing the thing that makes it matter.
+
+An empty ``impact`` on a finding is filled from the table; a non-empty one is
+kept, because a check that matched a specific line knows more about what it
+proved than a family-wide sentence does.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 
-from aurora.assessment.models import Finding, Severity
-from aurora.verification.cvss import CvssError, base_score
+from aurora.assessment.models import POTENTIAL, Finding, Severity
+from aurora.errors import AuroraError
+from aurora.scope.urls import url_origin
+from aurora.verification.cvss import CvssError, base_score, severity_band
 
-__all__ = ["IMPACT_DEFAULT", "VECTORS", "apply", "score"]
+__all__ = ["ELEVATED", "IMPACT_DEFAULT", "VECTORS", "apply", "calibrate", "score"]
 
 #: Vectors that describe an effect the check actually demonstrated.
 VECTORS: dict[str, tuple[str, str]] = {
@@ -37,7 +45,7 @@ VECTORS: dict[str, tuple[str, str]] = {
         "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
         "A traversal sequence in this parameter returns a file from outside the "
         "web root. Whoever can send the request reads files the application can "
-        "read — configuration, credentials, source.",
+        "read — configuration, credentials, source. Only /etc/passwd was read.",
     ),
     "open-redirect.parameter": (
         "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
@@ -68,7 +76,9 @@ VECTORS: dict[str, tuple[str, str]] = {
     ),
     "content.directory-listing": (
         "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
-        "Unlinked files in this directory can be enumerated and fetched.",
+        "Files that are not linked from anywhere appear in the listing and can "
+        "be requested by name. The listing itself was served; the files in it "
+        "were not fetched by this run.",
     ),
     "transport.plaintext": (
         "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
@@ -78,7 +88,8 @@ VECTORS: dict[str, tuple[str, str]] = {
     "cookies.httponly": (
         "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:L/A:N",
         "Any script on the origin can read this cookie, so one cross-site "
-        "scripting flaw escalates from page tampering to session theft.",
+        "scripting flaw escalates from page tampering to session theft. No such "
+        "script was found by this run.",
     ),
     "cookies.secure": (
         "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
@@ -88,7 +99,19 @@ VECTORS: dict[str, tuple[str, str]] = {
     "cookies.samesite": (
         "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
         "The cookie is attached to cross-site requests, the precondition for "
-        "most cross-site request forgery.",
+        "most cross-site request forgery. No cross-site request was submitted.",
+    ),
+    "headers.content-security-policy": (
+        "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N",
+        "No policy limits the scripts this page may load. That is the control "
+        "that would contain an injection flaw; on its own it changes nothing "
+        "and no injection was demonstrated on this page.",
+    ),
+    "headers.clickjacking": (
+        "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:N/I:L/A:N",
+        "The page can be framed by another origin. Clickjacking needs a victim "
+        "to interact with attacker-controlled content over this page; the "
+        "framing permission alone was observed.",
     ),
 }
 
@@ -97,9 +120,9 @@ _PREFIX_VECTORS: tuple[tuple[str, str, str], ...] = (
     (
         "exposure.",
         "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
-        "The file is readable by anyone who asks, and it holds material that "
-        "lets an attacker move further: credentials, source, configuration or "
-        "data.",
+        "The file is served to anonymous visitors. What it contains was matched "
+        "against this check's signature only; no value from it was used, and "
+        "what else the file holds was not enumerated.",
     ),
     (
         "disclosure.",
@@ -108,6 +131,24 @@ _PREFIX_VECTORS: tuple[tuple[str, str, str], ...] = (
         "to publish.",
     ),
 )
+
+#: A missing control becomes part of a demonstrated attack path. The condition
+#: is unchanged — the header is still absent — but the impact sentence is now
+#: supported by another finding from the same run, so the severity moves with
+#: it. The vector is scored with the specification, and the severity is taken
+#: from its band rather than written by hand next to it.
+ELEVATED: dict[str, tuple[str, str]] = {
+    "headers.content-security-policy": (
+        "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:L/A:N",
+        "Unencoded markup was reflected by this origin during the same run, and "
+        "no Content-Security-Policy limits what the browser will execute. The "
+        "absence therefore has a demonstrated injection to matter for. The "
+        "script itself was still not executed by this tool.",
+    ),
+}
+
+#: Checks that demonstrate an injection point on the origin they touch.
+_INJECTION_CHECKS = frozenset({"xss.reflected"})
 
 _DEFAULT_VECTORS: dict[Severity, str] = {
     Severity.CRITICAL: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
@@ -124,6 +165,14 @@ IMPACT_DEFAULT: dict[Severity, str] = {
     Severity.MEDIUM: "Demonstrated impact weakens a control the application relies on.",
     Severity.LOW: "The weakness is real but needs a second condition to matter.",
     Severity.INFO: "An observation worth fixing; no direct impact was demonstrated.",
+}
+
+_BAND_SEVERITY: dict[str, Severity] = {
+    "none": Severity.INFO,
+    "low": Severity.LOW,
+    "medium": Severity.MEDIUM,
+    "high": Severity.HIGH,
+    "critical": Severity.CRITICAL,
 }
 
 
@@ -157,7 +206,12 @@ def score(check_id: str, severity: Severity) -> tuple[str, float, str]:
 
 
 def apply(findings: tuple[Finding, ...] | list[Finding]) -> tuple[Finding, ...]:
-    """Attach the vector, score and impact to every finding that lacks them."""
+    """Attach the vector and score, and fill in an impact only where it is empty.
+
+    A check that matched a specific line of a specific file writes its own
+    ``impact``; replacing that with a family-wide sentence would lose the one
+    thing the check knows better than the table.
+    """
 
     scored: list[Finding] = []
     for finding in findings:
@@ -166,6 +220,60 @@ def apply(findings: tuple[Finding, ...] | list[Finding]) -> tuple[Finding, ...]:
             continue
         vector, value, impact = score(finding.check_id, finding.severity)
         scored.append(
-            replace(finding, cvss_vector=vector, cvss_score=value, impact=impact)
+            replace(
+                finding,
+                cvss_vector=vector,
+                cvss_score=value,
+                impact=finding.impact or impact,
+            )
         )
     return tuple(scored)
+
+
+def _origin(url: str) -> str | None:
+    try:
+        return url_origin(url)
+    except AuroraError:  # pragma: no cover - findings hold canonical URLs
+        return None
+
+
+def calibrate(findings: tuple[Finding, ...] | list[Finding]) -> tuple[Finding, ...]:
+    """Raise severity only where another finding supplies the missing impact.
+
+    A missing Content-Security-Policy is a hardening observation until the same
+    run demonstrates an injection point on the same origin. Then the header is
+    no longer hypothetical, and the severity follows the evidence rather than
+    the check's default. Nothing is lowered here: absence of a reflection is not
+    evidence that the header is fine.
+    """
+
+    injection_origins = {
+        origin
+        for finding in findings
+        if finding.check_id in _INJECTION_CHECKS
+        for origin in (_origin(finding.url),)
+        if origin is not None
+    }
+    if not injection_origins:
+        return tuple(findings)
+
+    calibrated: list[Finding] = []
+    for finding in findings:
+        entry = ELEVATED.get(finding.check_id)
+        if entry is None or _origin(finding.url) not in injection_origins:
+            calibrated.append(finding)
+            continue
+        vector, impact = entry
+        value = base_score(vector)
+        calibrated.append(
+            replace(
+                finding,
+                severity=_BAND_SEVERITY.get(severity_band(value), finding.severity),
+                cvss_vector=vector,
+                cvss_score=value,
+                impact=impact,
+                verification=POTENTIAL,
+            )
+        )
+    return tuple(calibrated)
+
