@@ -1,8 +1,9 @@
 # AURORA Architecture
 
 Version: `0.1.0-dev`
-Status: milestone 2 — discovery, passive checks, active validation and reporting
-implemented; persistence and deeper verification planned.
+Status: milestone 2 — discovery, passive checks, client-side script analysis,
+active validation and reporting implemented; persistence and deeper verification
+planned.
 
 This document describes the architecture AURORA is being built against, marks
 what exists today, and records the trade-offs behind the important decisions.
@@ -83,7 +84,7 @@ the reporting layer be exercised without a network.
 | `aurora.net` | Address policy, resolver, pinning, budgets, redirect-enforcing HTTPX client | Implemented |
 | `aurora.native` | Safe loading and ABI validation of the C component | Planned (Phase 5) |
 | `aurora.discovery` | Bounded same-origin crawl, standard-library HTML extraction | Implemented |
-| `aurora.assessment` | Passive checks, active validation probes, header fingerprints, canonical de-duplication, the run loop, findings | Implemented |
+| `aurora.assessment` | Passive checks, client-side script analysis, active validation probes, header fingerprints, canonical de-duplication, the run loop, findings | Implemented |
 | `aurora.verification` | CVSS v3.1 base vectors and scores from a rule table | Implemented |
 | `aurora.reporting` | Markdown, plain-text and JSON reports | Implemented |
 
@@ -241,6 +242,11 @@ because nothing in the run used it. Severity is not chosen by the check: it
 comes from the rule table's vector, and
 `aurora.verification.scoring.calibrate` raises the CSP finding only when another
 finding from the same run demonstrates an injection point on the same origin.
+Scripts are read, never executed: `aurora.assessment.clientside` scans inline
+and same-origin script for credential-shaped strings and for sinks, and reports
+each sink as `POTENTIAL` — the code is shipped, the effect was not driven.
+Comments are stripped before the structural checks, so a comment that says
+"without origin check" cannot suppress the finding it describes.
 De-duplication lives in `aurora.assessment.dedup`: equivalent URLs (`/path` and
 `/path/`, reordered query parameters) share an identity, and the evidence of
 every occurrence is merged into the finding rather than discarded. An

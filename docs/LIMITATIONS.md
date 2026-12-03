@@ -5,7 +5,8 @@ It is updated at every milestone; if a claim cannot be backed by a command that
 was executed, it does not belong in the README.
 
 Last updated: Phase 4 plus URL targets, active validation, finding quality
-(deduplication, evidence-limited impact, fingerprints) and Windows CI (`0.1.0-dev`).
+(deduplication, evidence-limited impact, fingerprints), client-side script
+analysis and Windows CI (`0.1.0-dev`).
 
 ---
 
@@ -13,8 +14,8 @@ Last updated: Phase 4 plus URL targets, active validation, finding quality
 
 | Claim | Status |
 |---|---|
-| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 425 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (425 tests), CLI smoke test | **TESTED in CI** (PR #7; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
+| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 437 tests, HTTP/HTTPS fixtures | **TESTED** |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (437 tests), CLI smoke test | **TESTED in CI** (PR #7; 400 tests at PR #6, 336 at PR #3 before the validation suite existed). The client-side pass has not been run on Windows yet. |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
@@ -87,13 +88,19 @@ unexecuted.
   Hosting platforms recognised from their own headers (GitHub Pages,
   Cloudflare, Vercel, Netlify, Firebase, Fastly, CloudFront, S3, Heroku,
   Varnish) are an informational fingerprint, not banner disclosure.
+- Client-side script analysis: inline and same-origin `<script>` files are
+  scanned for credential-shaped strings (masked, `INCONCLUSIVE`) and for sinks
+  (`innerHTML` assignment, a message handler without an origin check, a runtime
+  value assigned to `location`, a JWT decoded in the browser, storage-based
+  authorization, a query string merged without a prototype guard). Each sink is
+  observed code and `POTENTIAL`; nothing is executed.
 - Reporting: Markdown, plain-text and JSON writers with severity, confidence,
   CVSS and verification per finding, grouped into confirmed and potential
   findings, plus coverage, errors, skipped URLs and limitations.
 - CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
   `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
   crawls, runs the checks, writes the report).
-- 425 automated tests on Linux.
+- 437 automated tests on Linux.
 
 ## 3. Not implemented
 
@@ -104,14 +111,20 @@ unexecuted.
   completed, and no observations, findings or evidence rows are written to
   SQLite yet — the only artefact of a scan is the report file.
 - **Discovery depth.** Links and iframe sources on the starting origin only, at
-  the page cap; no JavaScript execution, no sitemap, no directory wordlist, and
-  `robots.txt` entries are reported rather than crawled.
+  the page cap; no sitemap and no directory wordlist, and `robots.txt` entries
+  are reported rather than crawled. Script files are read but never executed, so
+  a hash route (`#/admin`) is never requested: fragments do not reach the server.
 - **Fingerprint coverage.** Only the platforms listed in
   `aurora.assessment.fingerprint` are recognised, and only from response headers;
   no meta tag, script path, cookie name or DNS record is inspected.
 - **Credential validity.** A credential-shaped string is reported as
   `INCONCLUSIVE` with the value masked. AURORA does not test whether it is live,
   and reports that limit instead of implying the credential works.
+- **Client-side impact.** A DOM sink, message handler, redirect assignment or
+  storage-based authorization check in shipped script is `POTENTIAL`: no browser
+  is driven, so DOM XSS, postMessage XSS, prototype pollution, open redirects
+  and broken access control are reported as code that carries the flaw, not as
+  effects this run reproduced.
 - **Reporting.** Markdown, plain text and JSON; no HTML output and no report
   storage keyed to an assessment.
 - **Native C component.** No `CMakeLists.txt`, no C source, no loader.
@@ -144,7 +157,7 @@ unexecuted.
 ## 5. Testing gaps
 
 **Which tests skipped where.** On Linux (`os.name != "nt"`, `127.0.0.2`
-bindable) the suite reports `425 passed`, `0 skipped`. Exactly three tests can
+bindable) the suite reports `437 passed`, `0 skipped`. Exactly three tests can
 skip on other platforms, for stated reasons:
 
 | Test | Skips when | Reason |

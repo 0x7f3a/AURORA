@@ -35,6 +35,7 @@ was actually executed, skipped, or not implemented.
 | Standard-library transport fallback (no HTTPX needed) | IMPLEMENTED AND TESTED on Linux |
 | Discovery: bounded same-origin crawl, stdlib HTML parser | IMPLEMENTED AND TESTED on Linux |
 | Baseline checks: headers, cookies, disclosure, forms, reflection, SQL errors, exposed paths | IMPLEMENTED AND TESTED on Linux |
+| Client-side scripts: credential-shaped strings and DOM sinks in inline and same-origin script | IMPLEMENTED AND TESTED on Linux (read, never executed) |
 | Report writer: Markdown and plain text | IMPLEMENTED AND TESTED on Linux |
 | `aurora scan` (discovery → checks → report) | IMPLEMENTED AND TESTED (Linux, and Windows CI) |
 | Exploit verification, authenticated scanning, POST requests | NOT IMPLEMENTED |
@@ -196,6 +197,17 @@ the last is `INCONCLUSIVE`, masked in the evidence, and never treated as a live
 credential. Hosting platforms recognised from their own banner (GitHub Pages,
 Cloudflare, Vercel, Netlify, Fastly, CloudFront, S3, Heroku, Varnish) are
 reported as an informational fingerprint, not as banner disclosure.
+
+Scripts a page ships are read, never executed. Inline script and same-origin
+`<script src>` files are scanned for credential-shaped strings — masked and
+`INCONCLUSIVE`, exactly like a comment — and for sinks: an `innerHTML`
+assignment, a message handler with no origin check, a runtime value assigned to
+`location`, a JWT decoded in the browser, an authorization decision read from
+browser storage, and a query string merged into a plain object without a
+prototype guard. Each sink is `POTENTIAL`: the code that ships the flaw is in
+the report, and the run did not drive a browser to reproduce it. A comment in
+the script is stripped before those structural checks, so a note that says
+"without origin check" cannot suppress the finding it describes.
 
 `scope add` parses the URL once and stores the explicit rule, so the config
 stays readable and diffable:

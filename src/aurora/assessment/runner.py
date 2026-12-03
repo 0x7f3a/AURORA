@@ -4,7 +4,11 @@ One run performs, in order:
 
 1. a bounded same-origin crawl of the target;
 2. passive checks over every response the crawl already fetched;
-3. active validation, if enabled:
+3. client-side script analysis: the inline scripts and the same-origin
+   script files a page ships are scanned for credential-shaped strings and for
+   sinks (markup assignment, message handlers, location assignments,
+   client-side JWT decoding, storage-based authorization). Nothing is executed;
+4. active validation, if enabled:
 
    * a marker payload per discovered parameter, to see whether output is
      reflected unencoded;
@@ -14,7 +18,7 @@ One run performs, in order:
    * an off-origin URL for parameters that name a redirect target;
    * a fixed sensitive-path list and robots.txt;
 
-4. de-duplication of equivalent findings (with their evidence merged),
+5. de-duplication of equivalent findings (with their evidence merged),
    evidence-driven severity calibration, CVSS scoring from the rule table and
    ordering.
 
@@ -37,9 +41,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
-from aurora.assessment import checks, dedup
+from aurora.assessment import checks, clientside, dedup
 from aurora.assessment.models import Evidence, Finding, ScanResult
-from aurora.discovery.crawler import Page, crawl
+from aurora.discovery.crawler import Page, crawl, decode_body
 from aurora.errors import AuroraError
 from aurora.net.errors import BudgetExhausted
 from aurora.net.protocol import HttpFetcher
@@ -252,6 +256,36 @@ def _page_evidence(page: Page) -> Evidence:
     )
 
 
+async def _script_findings(
+    fetcher: HttpFetcher,
+    page: Page,
+    errors: list[str],
+    notify: Callable[[str], None],
+) -> list[Finding]:
+    """Scan the script a page ships; fetch only same-origin files."""
+
+    findings: list[Finding] = []
+    page_record = _page_evidence(page)
+    for inline in page.document.inline_scripts:
+        notify(f"script  {page.url} (inline)")
+        findings.extend(clientside.analyze_script(inline, page.url, page_record))
+    for url in clientside.script_references(page):
+        notify(f"script  {url}")
+        try:
+            result = await fetcher.fetch(url)
+        except AuroraError as exc:
+            errors.append(f"{url}: {exc}")
+            continue
+        headers = {name.lower(): value for name, value in result.headers.items()}
+        body = decode_body(headers.get("content-type", ""), result.body)
+        findings.extend(
+            clientside.analyze_script(
+                body, url, Evidence.from_result("script", result)
+            )
+        )
+    return findings
+
+
 def _with_page_evidence(page: Page, findings: list[Finding]) -> list[Finding]:
     if not findings:
         return []
@@ -286,6 +320,7 @@ async def run_scan(
     )
     notify(f"crawl  {len(crawled.pages)} page(s)")
 
+    errors = list(crawled.errors)
     findings: list[Finding] = []
     for page in crawled.pages:
         notify(f"check  {page.url}")
@@ -298,9 +333,9 @@ async def run_scan(
         page_findings.extend(checks.check_comments(page))
         page_findings.extend(checks.check_directory_listing(page))
         page_findings.extend(checks.check_forms(page))
+        page_findings.extend(await _script_findings(fetcher, page, errors, notify))
         findings.extend(_with_page_evidence(page, page_findings))
 
-    errors = list(crawled.errors)
     if options.active and crawled.pages:
         notify("probe  active validation")
         active_findings, active_errors = await _active_checks(

@@ -60,6 +60,7 @@ __all__ = [
     "probe_robots",
     "probe_sensitive_paths",
     "probe_sql_error",
+    "secret_matches",
     "with_parameter",
 ]
 
@@ -96,10 +97,23 @@ _SECRET_SHAPES: tuple[tuple[str, re.Pattern[str], int | None], ...] = (
     ("a Slack token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), None),
     ("a bearer token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"), None),
     (
+        "a Stripe secret key",
+        re.compile(r"\bsk_(?:test|live)_[A-Za-z0-9]{10,}"),
+        None,
+    ),
+    (
+        "a login and password pair",
+        re.compile(r"(?i)\b(?:login|user(?:name)?)\s*[:=]\s*\S+\s*/\s*(\S{4,})"),
+        1,
+    ),
+    (
         "a credential assignment",
         re.compile(
-            r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|"
-            r"token)\b\s*[:=]\s*[\"']?([^\s\"'<>]{6,})"
+            r"(?i)\b(?:password|passwd|pwd|pw|secret|api[_-]?key|apikey|"
+            r"jwt[_-]?secret|jwtsecret|secret[_-]?key|secretkey|stripe[_-]?key|"
+            r"stripekey|client[_-]?secret|private[_-]?key|access[_-]?key|"
+            r"access[_-]?token|auth[_-]?token|token)\b\s*[:=]\s*"
+            r"[\"']?([^\s\"'<>]{6,})"
         ),
         1,
     ),
@@ -754,6 +768,28 @@ def _secret_shape(text: str) -> tuple[str, str] | None:
     return None
 
 
+def secret_matches(text: str) -> list[tuple[str, str]]:
+    """Every distinct credential-shaped value in *text*, with its label.
+
+    The same exclusions as :func:`_secret_shape` apply, so a placeholder is
+    never reported as a secret in either comments or client-side script.
+    """
+
+    matches: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label, pattern, group in _SECRET_SHAPES:
+        for match in pattern.finditer(text):
+            value = match.group(group) if group is not None else match.group(0)
+            if group is not None and _PLACEHOLDER.match(value.strip("\"'").strip()):
+                continue
+            key = value.strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            matches.append((label, value))
+    return matches
+
+
 def classify_comment(text: str) -> CommentClassification | None:
     """Classify one comment; return ``None`` when it is ordinary prose.
 
@@ -1085,8 +1121,21 @@ async def probe_sql_error(
 
 
 def _probe_url(target: NormalizedURL, path: str) -> NormalizedURL:
+    """Resolve *path* under the target's directory, not the domain root.
+
+    A target served from ``/app/`` keeps its sensitive files under ``/app/``
+    too. Probing the origin root would leave the operator's include rule and be
+    refused, so a project site would never have its own files checked. The
+    resolved path still starts with the included prefix, so the scope policy
+    keeps evaluating every probe.
+    """
+
+    base = target.path.rstrip("/")
+    resolved = f"{base}/{path.lstrip('/')}" if base else path
+    if not resolved.startswith("/"):
+        resolved = "/" + resolved
     return NormalizedURL(
-        scheme=target.scheme, host=target.host, port=target.port, path=path
+        scheme=target.scheme, host=target.host, port=target.port, path=resolved
     )
 
 

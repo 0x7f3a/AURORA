@@ -82,6 +82,8 @@ class HtmlDocument:
     links: tuple[str, ...] = ()
     forms: tuple[Form, ...] = ()
     comments: tuple[str, ...] = ()
+    scripts: tuple[str, ...] = ()
+    inline_scripts: tuple[str, ...] = ()
 
     @property
     def directory_listing(self) -> bool:
@@ -98,6 +100,10 @@ class _Collector(HTMLParser):
         self._comments: list[str] = []
         self._current: dict[str, object] | None = None
         self._fields: list[FormField] = []
+        self._scripts: list[str] = []
+        self._inline_scripts: list[str] = []
+        self._in_script = 0
+        self._script_text: list[str] = []
 
     # -- forms ---------------------------------------------------------
     def _close_form(self) -> None:
@@ -128,6 +134,14 @@ class _Collector(HTMLParser):
             if src:
                 self._links.append(src)
             return
+        if tag == "script":
+            src = attributes.get("src", "").strip()
+            if src:
+                self._scripts.append(src)
+            else:
+                self._in_script += 1
+                self._script_text = []
+            return
         if tag == "form":
             self._close_form()
             self._current = {
@@ -146,12 +160,20 @@ class _Collector(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "title" and self._in_title:
             self._in_title -= 1
+        elif tag == "script" and self._in_script:
+            self._in_script -= 1
+            text = "".join(self._script_text).strip()
+            if text:
+                self._inline_scripts.append(text)
+            self._script_text = []
         elif tag == "form":
             self._close_form()
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self._title.append(data)
+        elif self._in_script:
+            self._script_text.append(data)
 
     def handle_comment(self, data: str) -> None:
         text = data.strip()
@@ -165,6 +187,8 @@ class _Collector(HTMLParser):
             links=tuple(dict.fromkeys(self._links)),
             forms=tuple(self._forms),
             comments=tuple(self._comments),
+            scripts=tuple(dict.fromkeys(self._scripts)),
+            inline_scripts=tuple(self._inline_scripts),
         )
 
 
