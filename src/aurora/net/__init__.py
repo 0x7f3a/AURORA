@@ -16,12 +16,14 @@ from aurora.net.addresses import (
     evaluate_address,
 )
 from aurora.net.budget import RateLimiter, RequestBudget
+from aurora.net.cookies import CookieIdentity, load_identity
 from aurora.net.errors import (
     AddressNotAllowed,
     BudgetExhausted,
     HeaderLimitExceeded,
     NetworkError,
     RequestTimedOut,
+    RequestTooLarge,
     ResolutionError,
     ResponseTooLarge,
     ScopeViolation,
@@ -29,6 +31,7 @@ from aurora.net.errors import (
     TransportError,
 )
 from aurora.net.pinning import PinnedTarget, build_pinned_target
+from aurora.net.protocol import HttpFetcher, IdentityFetcher
 from aurora.net.resolver import Resolver, SystemResolver
 from aurora.net.result import FetchResult
 from aurora.net.stdlib_client import StdlibClient
@@ -44,13 +47,17 @@ __all__ = [
     "AddressNotAllowed",
     "AuroraClient",
     "BudgetExhausted",
+    "CookieIdentity",
     "FetchResult",
     "HeaderLimitExceeded",
+    "HttpFetcher",
+    "IdentityFetcher",
     "NetworkError",
     "PinnedTarget",
     "RateLimiter",
     "RequestBudget",
     "RequestTimedOut",
+    "RequestTooLarge",
     "ResolutionError",
     "Resolver",
     "ResponseTooLarge",
@@ -62,4 +69,5 @@ __all__ = [
     "build_pinned_target",
     "classify_address",
     "evaluate_address",
+    "load_identity",
 ]

@@ -42,11 +42,13 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
 from aurora.assessment import checks, clientside, dedup
+from aurora.assessment.authorization import compare_identities
+from aurora.assessment.forms import replay as replay_forms
 from aurora.assessment.models import Evidence, Finding, ScanResult
 from aurora.discovery.crawler import Page, crawl, decode_body
 from aurora.errors import AuroraError
 from aurora.net.errors import BudgetExhausted
-from aurora.net.protocol import HttpFetcher
+from aurora.net.protocol import HttpFetcher, IdentityFetcher
 from aurora.observability.redaction import redact_url
 from aurora.scope.policy import ScopePolicy
 from aurora.scope.urls import NormalizedURL, normalize_url
@@ -66,6 +68,11 @@ class ScanOptions:
     max_pages: int = 20
     max_active_requests: int = 60
     active: bool = True
+    #: A second cookie-jar identity to compare collected pages against.
+    compare_identity: str | None = None
+    #: Replay a discovered form with and without its anti-CSRF token.
+    submit_forms: bool = False
+    max_form_submissions: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +211,15 @@ async def _active_checks(
                     "redirect",
                     lambda p=parameter: checks.probe_open_redirect(  # noqa: B023
                         fetcher, p.url, p.index, p.name
+                    ),
+                )
+            )
+        else:
+            probes.append(
+                (
+                    "template",
+                    lambda p=parameter, body=baseline_body: checks.probe_template_injection(  # noqa: B023
+                        fetcher, p.url, p.index, p.name, body
                     ),
                 )
             )
@@ -348,6 +364,38 @@ async def run_scan(
         findings.extend(active_findings)
         errors.extend(active_errors)
 
+    activity: list[str] = []
+    if options.active and options.compare_identity and crawled.pages:
+        if isinstance(fetcher, IdentityFetcher):
+            notify(f"compare  collected pages as {options.compare_identity}")
+            compare_findings, compare_errors = await compare_identities(
+                fetcher,
+                crawled.pages,
+                identity=options.compare_identity,
+                limit=12,
+                on_event=notify,
+            )
+            findings.extend(compare_findings)
+            errors.extend(compare_errors)
+        else:
+            errors.append(
+                "authorization differential skipped: this transport has no "
+                "identity support"
+            )
+
+    if options.submit_forms and crawled.pages:
+        notify("submit  discovered forms (token replay)")
+        form_findings, form_errors, replayed = await replay_forms(
+            fetcher,
+            crawled.pages,
+            limit=max(0, options.max_form_submissions),
+            marker_prefix=f"aurora-{int(time.time())}",
+            on_event=notify,
+        )
+        findings.extend(form_findings)
+        errors.extend(form_errors)
+        activity.extend(replayed)
+
     unique = dedup.deduplicate(findings)
     calibrated = scoring.calibrate(unique)
     scored = scoring.apply(calibrated)
@@ -368,6 +416,7 @@ async def run_scan(
         skipped=crawled.skipped,
         requests_made=0,
         passive_only=not options.active,
+        activity=tuple(activity),
     )
 
 

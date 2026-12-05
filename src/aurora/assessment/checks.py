@@ -59,6 +59,7 @@ __all__ = [
     "probe_path_traversal",
     "probe_reflection",
     "probe_robots",
+    "probe_template_injection",
     "probe_sensitive_paths",
     "probe_sql_error",
     "secret_matches",
@@ -411,6 +412,12 @@ _TRAVERSAL_MARKERS: tuple[str, ...] = (
 #: A protocol-relative URL on a domain reserved by RFC 2606, so the probe can
 #: never reach a real host even if a redirect were followed.
 _OPEN_REDIRECT_PAYLOAD = "//aurora-7f3a.invalid/"
+
+#: Arithmetic in the syntax of the common server-side template engines. An
+#: engine evaluates its own expression and prints ``49``; the others stay
+#: literal, so one request tells whether the value is treated as template code.
+_TEMPLATE_PAYLOAD = "{{7*7}}${7*7}<%=7*7%>"
+_TEMPLATE_RESULT = "49"
 
 
 def _record(label: str, result: FetchResult, observed: str = "") -> Evidence:
@@ -1117,6 +1124,50 @@ async def probe_reflection(
         confidence="medium",
         verification="POTENTIAL",
         records=(_record("probe", response, f"{signature!r} in body: {snippet}"),),
+    )
+
+
+async def probe_template_injection(
+    fetcher: HttpFetcher,
+    url: NormalizedURL,
+    index: int,
+    name: str,
+    baseline_body: str,
+) -> Finding | None:
+    """Send arithmetic template syntax and look for a computed result.
+
+    ``49`` is only meaningful if it was not already in the baseline response:
+    a page that quotes the number anyway would otherwise look like an
+    evaluation. The payload itself is never shown as an evaluation result; an
+    engine that did not evaluate it leaves the markup or its escaped form in
+    the document, and the arithmetic simply does not appear.
+    """
+
+    probe_url = with_parameter(url, index, _TEMPLATE_PAYLOAD)
+    response = await fetcher.fetch(probe_url.to_url())
+    body = response.body.decode("latin-1", "replace")
+    before = baseline_body.count(_TEMPLATE_RESULT)
+    after = body.count(_TEMPLATE_RESULT)
+    if after <= before:
+        return None
+    snippet = _snippet(body, _TEMPLATE_RESULT)
+    return _finding(
+        "ssti.expression-evaluated",
+        f"Parameter '{name}' is evaluated as template syntax",
+        Severity.HIGH,
+        probe_url.to_url(),
+        "The value of this parameter was interpreted as template code: an "
+        "arithmetic expression written in template syntax was evaluated by the "
+        "server and its result returned. The value is therefore not treated as "
+        "data, which is the condition for server-side template injection.",
+        f"Template arithmetic returned {_TEMPLATE_RESULT!r} where the baseline "
+        f"did not: " + snippet,
+        "Never evaluate user input as a template. Pass values as data to the "
+        "template, or render with a sandboxed engine that has no access to the "
+        "application's objects.",
+        confidence="high",
+        verification="CONFIRMED",
+        records=(_record("probe", response, f"{_TEMPLATE_RESULT!r} in body: {snippet}"),),
     )
 
 

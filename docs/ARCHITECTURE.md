@@ -2,8 +2,8 @@
 
 Version: `0.1.0-dev`
 Status: milestone 2 — discovery, passive checks, client-side script analysis,
-active validation and reporting implemented; persistence and deeper verification
-planned.
+active validation, identity-aware comparison, opt-in form replay and reporting
+implemented; persistence and deeper verification planned.
 
 This document describes the architecture AURORA is being built against, marks
 what exists today, and records the trade-offs behind the important decisions.
@@ -81,10 +81,10 @@ the reporting layer be exercised without a network.
 | `aurora.storage` | SQLite connections, pragmas, versioned migrations, assessment repository | Implemented (assessments only) |
 | `aurora.paths` | Cross-platform workspace resolution (`AURORA_HOME`, `%APPDATA%`, XDG) | Implemented |
 | `aurora.scope` | URL canonicalisation, scope rules, include/exclude decisions | Implemented |
-| `aurora.net` | Address policy, resolver, pinning, budgets, redirect-enforcing HTTPX client | Implemented |
+| `aurora.net` | Address policy, resolver, pinning, cookie identities, budgets, redirect-enforcing HTTPX and standard-library clients | Implemented |
 | `aurora.native` | Safe loading and ABI validation of the C component | Planned (Phase 5) |
 | `aurora.discovery` | Bounded same-origin crawl, standard-library HTML extraction | Implemented |
-| `aurora.assessment` | Passive checks, client-side script analysis, active validation probes, header fingerprints, canonical de-duplication, the run loop, findings | Implemented |
+| `aurora.assessment` | Passive checks, client-side script analysis, active validation probes, the identity differential, the form replay, header fingerprints, canonical de-duplication, the run loop, findings | Implemented |
 | `aurora.verification` | CVSS v3.1 base vectors and scores from a rule table | Implemented |
 | `aurora.reporting` | Markdown, plain-text and JSON reports | Implemented |
 
@@ -214,8 +214,9 @@ acceptable; it is revisited only if measurements justify it.
 
 ### Known gaps in this layer
 
-- Only `GET` and `HEAD` are implemented; no request bodies, cookies or
-  authentication flows yet.
+- `POST` exists only for the opt-in form replay; request bodies are capped at
+  `max_request_bytes`. A session comes from a cookie jar — AURORA never logs
+  in.
 - Only the first authorised address is used; there is no retry against another
   validated address.
 - `max_header_bytes` is enforced after parsing (it bounds what AURORA accepts,

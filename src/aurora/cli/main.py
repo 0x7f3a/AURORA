@@ -34,6 +34,7 @@ from aurora.assessment.models import (
     count_by_verification,
 )
 from aurora.assessment.runner import ScanOptions, run_scan, with_request_count
+from aurora.net.cookies import load_identity
 from aurora.net.factory import create_client, transport_name
 from aurora.reporting.report import ReportContext, write_reports
 from aurora.scope.policy import ScopePolicy
@@ -183,9 +184,12 @@ def _build_parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         description=(
             "Crawl the target, run the checks, validate what they find and write a "
             "report. The target must be inside the configured scope; when it is not, "
-            "scan offers to add it. Only GET requests are sent: validation confirms "
-            "an effect (a reflected marker, a database error, a traversal read, an "
-            "off-origin redirect) and never extracts data or changes state."
+            "scan offers to add it. GET is the default: validation confirms an "
+            "effect (a reflected marker, a database error, a traversal read, an "
+            "off-origin redirect, template arithmetic) and never extracts data. "
+            "--submit-forms is the only switch that writes state: it replays a "
+            "discovered non-password form, once with its anti-CSRF token and once "
+            "without, with a unique marker in its text fields."
         ),
     )
     _add_common_flags(scan_parser, suppressed=True)
@@ -223,6 +227,37 @@ def _build_parsers() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         "--passive-only",
         action="store_true",
         help="skip the active validation probes",
+    )
+    scan_parser.add_argument(
+        "--session",
+        metavar="PATH",
+        help=(
+            "Netscape cookie jar to scan as (the file is read, never logged); "
+            "AURORA does not log in"
+        ),
+    )
+    scan_parser.add_argument(
+        "--compare-session",
+        metavar="PATH",
+        help=(
+            "second cookie jar; ask each collected page as both accounts and "
+            "compare the documents"
+        ),
+    )
+    scan_parser.add_argument(
+        "--submit-forms",
+        action="store_true",
+        help=(
+            "replay a discovered form with and without its anti-CSRF token "
+            "(writes a marked value; off by default)"
+        ),
+    )
+    scan_parser.add_argument(
+        "--max-form-submissions",
+        type=int,
+        default=5,
+        metavar="N",
+        help="cap the form replay requests (default: 5)",
     )
     scan_parser.add_argument(
         "--allow-private",
@@ -543,10 +578,29 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
 
     max_pages = int(getattr(args, "max_pages", 20))
     max_active = int(getattr(args, "max_active_requests", 60))
+    max_forms = int(getattr(args, "max_form_submissions", 5))
     if max_pages < 1:
         raise UsageError("--max-pages must be at least 1")
     if max_active < 0:
         raise UsageError("--max-active-requests must not be negative")
+    if max_forms < 0:
+        raise UsageError("--max-form-submissions must not be negative")
+
+    session_path = getattr(args, "session", None)
+    compare_path = getattr(args, "compare_session", None)
+    if compare_path and not session_path:
+        raise UsageError("--compare-session needs --session")
+    identities = {}
+    default_identity = None
+    if session_path:
+        identities["primary"] = load_identity(
+            "primary", Path(session_path).expanduser()
+        )
+        default_identity = "primary"
+    if compare_path:
+        identities["compare"] = load_identity(
+            "compare", Path(compare_path).expanduser()
+        )
 
     target = _scan_target(args, console)
     policy = ScopePolicy.from_settings(config.scope)
@@ -564,6 +618,9 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
         max_pages=max_pages,
         max_active_requests=max_active,
         active=not bool(getattr(args, "passive_only", False)),
+        compare_identity="compare" if compare_path else None,
+        submit_forms=bool(getattr(args, "submit_forms", False)),
+        max_form_submissions=max_forms,
     )
 
     console.out("")
@@ -573,6 +630,11 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
     console.out(
         f"mode        {'passive only' if not options.active else 'passive + active validation'}"
     )
+    for name in ("primary", "compare"):
+        if name in identities:
+            console.out(f"identity    {identities[name].describe()}")
+    if options.submit_forms:
+        console.out("forms       replay with and without the anti-CSRF token")
     console.out("")
 
     async def _run():  # noqa: ANN202 - local coroutine holding the client
@@ -581,6 +643,8 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
             network_limits=config.network,
             run_limits=config.run,
             user_agent=config.user_agent,
+            identities=identities or None,
+            default_identity=default_identity,
         ) as client:
             result = await run_scan(
                 client, policy, target, options=options, on_event=console.out
@@ -600,6 +664,12 @@ def _cmd_scan(args: argparse.Namespace, paths: AppPaths, console: CliConsole) ->
         )
     except OSError as exc:
         raise StorageError(f"cannot write the report: {exc}") from exc
+
+    if result.activity:
+        console.out("")
+        console.out("ACTIVITY")
+        for item in result.activity:
+            console.out(f"  {item}")
 
     counts = count_by_severity(result.findings)
     summary = ", ".join(

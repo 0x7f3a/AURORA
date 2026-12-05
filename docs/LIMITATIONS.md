@@ -4,9 +4,11 @@ This file states what has been verified, what has not, and what does not exist.
 It is updated at every milestone; if a claim cannot be backed by a command that
 was executed, it does not belong in the README.
 
-Last updated: Phase 4 plus URL targets, active validation, finding quality
-(deduplication, evidence-limited impact, fingerprints), client-side script
-analysis and Windows CI (`0.1.0-dev`).
+Last updated: Phase 4 plus URL targets, active validation, identity-aware
+scanning (cookie jars and the authorization differential), the opt-in anti-CSRF
+form replay, the template-arithmetic proof, finding quality (deduplication,
+evidence-limited impact, fingerprints), client-side script analysis and Windows
+CI (`0.1.0-dev`).
 
 ---
 
@@ -14,8 +16,9 @@ analysis and Windows CI (`0.1.0-dev`).
 
 | Claim | Status |
 |---|---|
-| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 449 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (449 tests), CLI smoke test | **TESTED in CI** (PR #8 at 437; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
+| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 463 tests, HTTP/HTTPS fixtures | **TESTED** |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (463 tests), CLI smoke test | **TESTED in CI** (PR #8 at 437; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
+| Identity and form-replay tests against a real local server | **TESTED on Linux**; no Docker, Juice Shop or third-party target was used |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
@@ -67,9 +70,31 @@ unexecuted.
 - Active validation: a marker payload per discovered parameter (unencoded
   reflection), a single quote (database error), a traversal sequence for
   parameters named or shaped like a file path (either `/etc/passwd` comes back
-  or it does not) and an off-origin URL for parameters named like a redirect
-  target. The path and redirect probes are chosen from the parameter's name and
-  value, so the request budget is not spent on probes that cannot apply.
+  or it does not), an off-origin URL for parameters named like a redirect
+  target, and template arithmetic (`{{7*7}}`, `${7*7}`, `<%=7*7%>`) for every
+  other parameter. The arithmetic is `CONFIRMED` template injection only when
+  `49` appears where the baseline did not have it. Parameters are classified
+  by name and value first, so the request budget is not spent on probes that
+  cannot apply.
+- Session identities: a Netscape `cookies.txt` jar is parsed directly (not
+  through `http.cookiejar`, whose browser policy silently drops IP-literal
+  hosts), and cookies are matched per URL by domain, subdomain flag, path
+  boundary, `Secure` and expiry. A malformed or empty jar is a configuration
+  error, never a half-loaded session.
+- Authorization differential: each collected page is asked again with no
+  cookies and as a second jar. A page that anonymous also receives is public
+  and is skipped; a page that anonymous is refused and the second identity
+  receives with at least 90% text similarity is `CONFIRMED`
+  (`access-control.differential`). Whether the document is account-specific
+  cannot be proven from a response, so the finding is `confidence: medium` and
+  says so.
+- Form replay (opt-in, `--submit-forms`): a discovered form is submitted only
+  when it is same-origin, has no password field, and carries a hidden
+  anti-CSRF token. It is submitted once with the token and once without, with
+  a unique marker in its text fields; both `2xx/3xx` with at least 90%
+  similarity is `CONFIRMED` `forms.csrf-not-enforced`. A rejected token-less
+  submission is recorded as activity, not as a finding. Every action is listed
+  in the report's Activity section.
 - Evidence and scoring: each finding carries the request metadata that produced
   it (method, URL, status, content type, size, timing), redacted with the same
   rules as the logs; CVSS v3.1 base vectors come from a rule table keyed by check
@@ -113,16 +138,26 @@ unexecuted.
 - CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
   `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
   crawls, runs the checks, writes the report).
-- 449 automated tests on Linux.
+- 463 automated tests on Linux.
 
 ## 3. Not implemented
 
-- **Validation beyond single requests.** Validation proves only the effect one
-  GET request can reach: an unencoded reflection (still `POTENTIAL`, because no
-  browser was driven), a database error, a traversal read of one well-known
-  file, an off-origin redirect. No data is extracted, no exploit chain is
-  completed, and no observations, findings or evidence rows are written to
-  SQLite yet — the only artefact of a scan is the report file.
+- **Validation beyond the declared requests.** Validation proves only the
+  effect those requests reach: an unencoded reflection (still `POTENTIAL`,
+  because no browser was driven), a database error, a traversal read of one
+  well-known file, an off-origin redirect, template arithmetic and one form
+  submission pair. No data is extracted, no exploit chain is completed, and
+  no observations, findings or evidence rows are written to SQLite yet — the
+  only artefact of a scan is the report file.
+- **Out-of-band verification.** SSRF, blind XXE and blind command injection
+  need a listener the target can reach and that AURORA can read, which is not
+  implemented. There is no listener and no callback URL option, so those
+  classes are not tested rather than guessed at.
+- **Form replay scope.** Only a form with a hidden token is submitted, and
+  only with marked text values; a form without a token, a password form, a
+  cross-origin action and a file upload are skipped. Bulk edits, deletion and
+  multi-step business logic are out of reach. A replay leaves the marker in
+  whatever the form writes, and the run does not remove it.
 - **Discovery depth.** Links and iframe sources on the starting origin only, at
   the page cap; no sitemap and no directory wordlist, and `robots.txt` entries
   are reported rather than crawled. Script files are read but never executed, so
@@ -145,8 +180,9 @@ unexecuted.
 - **Assessment lifecycle.** No `assess` command; `scan` runs without creating an
   assessment row, so scope stays configured globally in `config.json` rather
   than persisted per assessment in `scope_targets`.
-- **Request methods beyond `GET`/`HEAD`.** No bodies, forms, cookies or
-  authentication flows.
+- **No login and no credentials.** A session is supplied as a cookie jar;
+  AURORA never submits a username or password. `DELETE`, `PUT` and `PATCH` are
+  refused, and `POST` is used only by the opt-in form replay.
 - **Log rotation.** Single log file per workspace; Python's
   `RotatingFileHandler` is avoided for now because renaming an open file is
   fragile on Windows.
@@ -170,7 +206,7 @@ unexecuted.
 ## 5. Testing gaps
 
 **Which tests skipped where.** On Linux (`os.name != "nt"`, `127.0.0.2`
-bindable) the suite reports `449 passed`, `0 skipped`. Exactly three tests can
+bindable) the suite reports `463 passed`, `0 skipped`. Exactly three tests can
 skip on other platforms, for stated reasons:
 
 | Test | Skips when | Reason |
@@ -184,6 +220,9 @@ The remaining gaps:
 - No Windows execution; CI authored but never run.
 - The ping/pinning rebinding test skips where `127.0.0.2` cannot be bound.
 - No IPv6 socket test, no HTTP/2 test, no proxy test.
+- No Docker or real third-party application was scanned: the identity,
+  template and form-replay tests use local fixtures. `POST` redirect rewriting
+  (301/302/303 to `GET`) is implemented but not directly tested.
 - No fuzzing. Native fuzzing is not applicable until Phase 5.
 - The Rich/colour output path is not exercised in CI: `pytest` captures output,
   which is not a TTY, so only the plain writer path runs.
@@ -219,7 +258,7 @@ The remaining gaps:
   validated address, and no connection-level retry at all (`retries=0`).
 - One connection per hop is a deliberate correctness trade-off; revisit only
   with measurements.
-- Redirect handling does not implement method rewriting (irrelevant while only
-  `GET`/`HEAD` exist) and ignores `Refresh` headers deliberately.
+- Redirect handling rewrites a redirected `POST` to `GET` for 301/302/303 and
+  keeps the body for 307/308; it ignores `Refresh` headers deliberately.
 - An `AuroraClient` belongs to one event loop (it owns an `asyncio.Semaphore`
   and a rate-limiter lock); it is not safe to share across `asyncio.run` calls.

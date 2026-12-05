@@ -11,10 +11,12 @@ was actually executed, skipped, or not implemented.
 > (workspace, configuration, platform detection, SQLite schema, redacting
 > logging, CLI), the bounded network layer (scope engine, address policy,
 > pinned HTTP transport with manual redirects, budgets, timeouts, cancellation),
-> a baseline scanner (`aurora scan`: discovery + checks + Markdown/text report),
-> and a standard-library transport used when HTTPX is absent. Exploit
-> verification, authenticated scanning and the native component are **not
-> implemented yet**.
+> a scanner (`aurora scan`: discovery + checks + active validation + report),
+> optional session identities from a cookie jar, an authorization differential
+> across two identities, an opt-in anti-CSRF form replay, a template-arithmetic
+> differential proof, and a standard-library transport used when HTTPX is
+> absent. Exploit verification, an out-of-band callback listener and the native
+> component are **not implemented yet**.
 
 ## Status
 
@@ -38,7 +40,11 @@ was actually executed, skipped, or not implemented.
 | Client-side scripts: credential-shaped strings and DOM sinks in inline and same-origin script | IMPLEMENTED AND TESTED on Linux (read, never executed) |
 | Report writer: Markdown and plain text | IMPLEMENTED AND TESTED on Linux |
 | `aurora scan` (discovery → checks → report) | IMPLEMENTED AND TESTED (Linux, and Windows CI) |
-| Exploit verification, authenticated scanning, POST requests | NOT IMPLEMENTED |
+| Session identities: a Netscape cookie jar, never a login | IMPLEMENTED AND TESTED (Linux) |
+| Authorization differential: one URL asked as two identities | IMPLEMENTED AND TESTED (Linux) |
+| Template arithmetic as a server-side template-injection proof | IMPLEMENTED AND TESTED (Linux) |
+| Form replay: submission with and without the anti-CSRF token (opt-in POST) | IMPLEMENTED AND TESTED (Linux) |
+| Exploit verification, out-of-band callback listener | NOT IMPLEMENTED |
 | Native C component | NOT IMPLEMENTED (Phase 5; responsibility defined in `docs/ARCHITECTURE.md`) |
 
 The precise evidence behind this table is in
@@ -164,7 +170,9 @@ report      ./lab/reports/scan-127.0.0.1-20261128-104501.md
 
 Options: `--report PATH` (a `.md`/`.txt`/`.json` file or a directory), `--format
 {md,txt,json,both}`, `--max-pages N`, `--max-active-requests N`, `--passive-only`,
-`--allow-private`, `--yes` (add an out-of-scope target without asking).
+`--session PATH`, `--compare-session PATH`, `--submit-forms`,
+`--max-form-submissions N`, `--allow-private`, `--yes` (add an out-of-scope
+target without asking).
 
 What the checks cover:
 
@@ -178,11 +186,20 @@ What the checks cover:
 | Input | reflected parameter (marker with quotes and tags), database error from a single quote, path traversal for parameters named or shaped like a file path, open redirect for parameters named like a redirect target |
 | Exposure | `.git/config`, `.env`, `WEB-INF/web.xml`, `server-status`, `server-info`, `phpinfo.php`, `backup.sql`, `backup.zip`, `config.php.bak`, `web.config`, `.htaccess`, `docker-compose.yml`, `Dockerfile`, `.DS_Store` |
 
-Only `GET` is sent. No form is submitted, no session is used, and nothing is
-written or extracted. Validation goes as far as one request can prove: a
-traversal read of `/etc/passwd` and a redirect to another origin are `CONFIRMED`
-because the effect was reproduced, while a reflected marker and a database error
-stay `POTENTIAL` because script execution and data access were not driven.
+`GET` is the default and nothing is written or extracted. Validation goes as far
+as the declared requests can prove: a traversal read of `/etc/passwd`, a redirect
+to another origin and a template arithmetic result are `CONFIRMED` because the
+effect was reproduced, while a reflected marker and a database error stay
+`POTENTIAL` because script execution and data access were not driven.
+
+`--session PATH` scans as a session exported in Netscape `cookies.txt` format;
+`--compare-session PATH` asks each collected page as that second account and
+reports when a page protected from anonymous visitors is identical for both.
+AURORA never logs in and never prints a cookie value. `--submit-forms` is
+separate and opt-in: it replays a discovered non-password form once with its
+anti-CSRF token and once without, writes a unique marker in its text fields,
+and reports `forms.csrf-not-enforced` only when both submissions were accepted.
+`--max-form-submissions N` caps that replay (default 5).
 Every finding carries a CVSS v3.1 base vector from a rule table, and findings
 that describe a host as a whole (missing headers, cookie flags, banners) are
 reported once per origin, not once per page.

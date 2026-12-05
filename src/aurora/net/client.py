@@ -33,10 +33,12 @@ from aurora.config.models import NetworkLimits, RunLimits
 from aurora.errors import ConfigError, UrlError, UsageError
 from aurora.net.addressing import resolve_and_validate
 from aurora.net.budget import RateLimiter, RequestBudget
+from aurora.net.cookies import CookieIdentity
 from aurora.net.errors import (
     AddressNotAllowed,
     HeaderLimitExceeded,
     RequestTimedOut,
+    RequestTooLarge,
     ResponseTooLarge,
     ScopeViolation,
     TooManyRedirects,
@@ -51,7 +53,9 @@ from aurora.scope.urls import NormalizedURL, normalize_url
 __all__ = ["AuroraClient", "FetchResult"]
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
-_ALLOWED_METHODS = frozenset({"GET", "HEAD"})
+_ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST"})
+#: A POST that is redirected with one of these becomes a GET, as browsers do.
+_POST_TO_GET = frozenset({301, 302, 303})
 
 
 def _load_verify(verify: bool | str | ssl.SSLContext) -> bool | ssl.SSLContext:
@@ -99,12 +103,20 @@ class AuroraClient:
         user_agent: str,
         resolver: Resolver | None = None,
         verify: bool | str | ssl.SSLContext = True,
+        identities: Mapping[str, CookieIdentity] | None = None,
+        default_identity: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._policy = policy
         self._limits = network_limits
         self._user_agent = user_agent
+        self._identities = dict(identities or {})
+        if default_identity is not None and default_identity not in self._identities:
+            raise ConfigError(
+                f"default identity {default_identity!r} has no cookie jar"
+            )
+        self._default_identity = default_identity
         self._resolver: Resolver = resolver if resolver is not None else SystemResolver()
         self._verify = _load_verify(verify)
         self._clock = clock
@@ -140,27 +152,91 @@ class AuroraClient:
 
         self._closed = True
 
-    async def fetch(self, url: str, *, method: str = "GET") -> FetchResult:
+    async def fetch(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        content_type: str = "",
+    ) -> FetchResult:
+        """Perform one bounded request as the default identity."""
+
+        return await self._fetch(
+            url,
+            method=method,
+            body=body,
+            content_type=content_type,
+            identity=self._default_identity,
+        )
+
+    async def fetch_as(
+        self,
+        identity: str | None,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        content_type: str = "",
+    ) -> FetchResult:
+        """Perform one bounded request as *identity*, or with no cookies."""
+
+        return await self._fetch(
+            url,
+            method=method,
+            body=body,
+            content_type=content_type,
+            identity=identity,
+        )
+
+    async def _fetch(
+        self,
+        url: str,
+        *,
+        method: str,
+        body: bytes | None,
+        content_type: str,
+        identity: str | None,
+    ) -> FetchResult:
         """Perform one bounded request, following only in-scope redirects."""
 
         if self._closed:
             raise UsageError("client is closed")
         verb = method.upper()
         if verb not in _ALLOWED_METHODS:
-            raise UsageError(f"method {method!r} is not supported; use GET or HEAD")
+            raise UsageError(
+                f"method {method!r} is not supported; use GET, HEAD or POST"
+            )
+        if body is not None and verb != "POST":
+            raise UsageError("a request body is only sent with POST")
+        if verb == "POST" and not content_type:
+            raise UsageError("POST needs a content type")
+        if body is not None and len(body) > self._limits.max_request_bytes:
+            raise RequestTooLarge(
+                f"request body exceeded {self._limits.max_request_bytes} bytes"
+            )
 
         requested = normalize_url(url)
 
         try:
             async with asyncio.timeout(self._limits.total_timeout_seconds):
-                return await self._follow_redirects(requested, verb)
+                return await self._follow_redirects(
+                    requested, verb, body, content_type, identity
+                )
         except TimeoutError as exc:
             raise RequestTimedOut(
                 f"request to {requested.to_url()} exceeded "
                 f"{self._limits.total_timeout_seconds:g}s total timeout"
             ) from exc
 
-    async def _follow_redirects(self, requested: NormalizedURL, method: str) -> FetchResult:
+    async def _follow_redirects(
+        self,
+        requested: NormalizedURL,
+        method: str,
+        body: bytes | None,
+        content_type: str,
+        identity: str | None,
+    ) -> FetchResult:
         started = self._clock()
         current = requested
         chain: list[str] = []
@@ -174,7 +250,7 @@ class AuroraClient:
             address = await self._validated_address(current, decision)
             chain.append(current.to_url())
 
-            hop = await self._send(current, address, method)
+            hop = await self._send(current, address, method, body, content_type, identity)
 
             if hop.location is not None and hop.status_code in _REDIRECT_STATUS_CODES:
                 if hop_index >= self._limits.max_redirects:
@@ -189,6 +265,8 @@ class AuroraClient:
                         f"refusing redirect from {current.to_url()} to "
                         f"{hop.location!r}: {exc}"
                     ) from exc
+                if method == "POST" and hop.status_code in _POST_TO_GET:
+                    method, body, content_type = "GET", None, ""
                 continue
 
             return FetchResult(
@@ -215,22 +293,42 @@ class AuroraClient:
             allow_private=decision.allow_private,
         )
 
-    async def _send(self, url: NormalizedURL, address: str, method: str) -> _Hop:
+    async def _send(
+        self,
+        url: NormalizedURL,
+        address: str,
+        method: str,
+        body: bytes | None,
+        content_type: str,
+        identity: str | None,
+    ) -> _Hop:
         target = build_pinned_target(url, address)
 
         self._budget.reserve()
         async with self._semaphore:
             await self._limiter.acquire()
 
+            headers = {
+                "Host": target.host_header,
+                "User-Agent": self._user_agent,
+                "Accept": "*/*",
+                "Connection": "close",
+            }
+            cookie = (
+                self._identities[identity].header_for(url)
+                if identity is not None
+                else ""
+            )
+            if cookie:
+                headers["Cookie"] = cookie
+            if body is not None:
+                headers["Content-Type"] = content_type
+
             request = httpx.Request(
                 method,
                 target.connect_url,
-                headers={
-                    "Host": target.host_header,
-                    "User-Agent": self._user_agent,
-                    "Accept": "*/*",
-                    "Connection": "close",
-                },
+                headers=headers,
+                content=body,
                 extensions=dict(target.extensions),
             )
 
