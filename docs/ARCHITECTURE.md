@@ -245,8 +245,22 @@ finding from the same run demonstrates an injection point on the same origin.
 Scripts are read, never executed: `aurora.assessment.clientside` scans inline
 and same-origin script for credential-shaped strings and for sinks, and reports
 each sink as `POTENTIAL` — the code is shipped, the effect was not driven.
-Comments are stripped before the structural checks, so a comment that says
-"without origin check" cannot suppress the finding it describes.
+Each sink is judged on a bounded region around it — the message handler's own
+body, or a window either side of the match — so an unrelated `innerHTML`
+elsewhere in the same file cannot stand in for the value an assignment
+receives. A rule that names a runtime source is skipped when that source is not
+in the region: a markup assignment of a fixed string is code style, not an
+injection point this run can claim. A markup assignment whose value is built
+at runtime without a recognised source is still reported, at `low`
+confidence: the sink is certain, the attacker's reach is not, and the impact
+sentence says so. Comments are stripped before the
+structural checks, so a comment that says "without origin check" cannot
+suppress the finding it describes, and an unrelated `origin` variable
+elsewhere in the file cannot suppress it either.
+Evidence snippets are cut on token edges, and `mask_secrets` masks every
+credential-shaped value in the region — including the short placeholders that
+are not reported — so a snippet never prints the value behind a
+credential-named key.
 De-duplication lives in `aurora.assessment.dedup`: equivalent URLs (`/path` and
 `/path/`, reordered query parameters) share an identity, and the evidence of
 every occurrence is merged into the finding rather than discarded. An

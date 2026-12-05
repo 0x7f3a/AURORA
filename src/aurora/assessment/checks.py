@@ -53,6 +53,7 @@ __all__ = [
     "check_security_headers",
     "check_transport",
     "classify_comment",
+    "mask_secrets",
     "parameter_kind",
     "probe_open_redirect",
     "probe_path_traversal",
@@ -768,11 +769,16 @@ def _secret_shape(text: str) -> tuple[str, str] | None:
     return None
 
 
-def secret_matches(text: str) -> list[tuple[str, str]]:
+def secret_matches(
+    text: str, *, include_placeholders: bool = False
+) -> list[tuple[str, str]]:
     """Every distinct credential-shaped value in *text*, with its label.
 
     The same exclusions as :func:`_secret_shape` apply, so a placeholder is
-    never reported as a secret in either comments or client-side script.
+    never *reported* as a secret in either comments or client-side script.
+    ``include_placeholders`` answers the other question: masking an evidence
+    snippet must not print a value merely because it is too short or too
+    obviously fake to report. Detection and publication are separate.
     """
 
     matches: list[tuple[str, str]] = []
@@ -780,7 +786,11 @@ def secret_matches(text: str) -> list[tuple[str, str]]:
     for label, pattern, group in _SECRET_SHAPES:
         for match in pattern.finditer(text):
             value = match.group(group) if group is not None else match.group(0)
-            if group is not None and _PLACEHOLDER.match(value.strip("\"'").strip()):
+            if (
+                not include_placeholders
+                and group is not None
+                and _PLACEHOLDER.match(value.strip("\"'").strip())
+            ):
                 continue
             key = value.strip()
             if key in seen:
@@ -788,6 +798,36 @@ def secret_matches(text: str) -> list[tuple[str, str]]:
             seen.add(key)
             matches.append((label, value))
     return matches
+
+
+def mask_secrets(text: str) -> str:
+    """Replace every credential-shaped value in *text* with ``<redacted>``.
+
+    Values are replaced at the span they matched, not by searching for the
+    value: a short placeholder such as ``secret`` also occurs inside ordinary
+    words, and a snippet should not be mangled by that. Placeholders are
+    masked here even though they are not reported, so no snippet ever prints
+    the value behind a credential-named key.
+    """
+
+    spans: list[tuple[int, int]] = []
+    for _label, pattern, group in _SECRET_SHAPES:
+        for match in pattern.finditer(text):
+            spans.append(match.span(0) if group is None else match.span(group))
+    if not spans:
+        return text
+
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in sorted(spans):
+        if end <= cursor:
+            continue
+        start = max(start, cursor)
+        pieces.append(text[cursor:start])
+        pieces.append("<redacted>")
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def classify_comment(text: str) -> CommentClassification | None:
