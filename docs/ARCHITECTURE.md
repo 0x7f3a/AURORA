@@ -250,7 +250,10 @@ body, or a window either side of the match — so an unrelated `innerHTML`
 elsewhere in the same file cannot stand in for the value an assignment
 receives. A rule that names a runtime source is skipped when that source is not
 in the region: a markup assignment of a fixed string is code style, not an
-injection point this run can claim. Comments are stripped before the
+injection point this run can claim. A markup assignment whose value is built
+at runtime without a recognised source is still reported, at `low`
+confidence: the sink is certain, the attacker's reach is not, and the impact
+sentence says so. Comments are stripped before the
 structural checks, so a comment that says "without origin check" cannot
 suppress the finding it describes, and an unrelated `origin` variable
 elsewhere in the file cannot suppress it either.

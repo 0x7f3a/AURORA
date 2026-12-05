@@ -14,8 +14,8 @@ analysis and Windows CI (`0.1.0-dev`).
 
 | Claim | Status |
 |---|---|
-| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 446 tests, HTTP/HTTPS fixtures | **TESTED** |
-| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (446 tests), CLI smoke test | **TESTED in CI** (PR #8 at 437; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
+| Linux (Ubuntu 24.04.5 LTS, x86_64, Python 3.12.3): install, CLI, 449 tests, HTTP/HTTPS fixtures | **TESTED** |
+| Windows (`windows-latest`, Python 3.11 and 3.12): install, full suite (449 tests), CLI smoke test | **TESTED in CI** (PR #8 at 437; 400 tests at PR #6, 336 at PR #3 before the validation suite existed) |
 | Windows 10/11 physical desktop | **NOT EXECUTED** — CI covers `windows-latest` (Windows Server 2022); no desktop host has been used |
 | Windows path logic (`%APPDATA%`, `aurora.dll`) | **TESTED** on Linux as pure logic and on `windows-latest` as real paths |
 | DNS-rebinding experiment (`127.0.0.2` attacker server) | **TESTED on Linux**; the test **skips** on platforms that cannot bind a second loopback address |
@@ -98,17 +98,22 @@ unexecuted.
   message listener), and a sink that names a runtime source is reported only
   when the source is inside that region: markup built from a fixed string, a
   navigation to a fixed path and a library `x.merge(...)` call are not
-  reported. A runtime value this tool does not recognise (an arbitrary
-  variable interpolated into a template literal, a function argument) is not
-  reported either, so a DOM sink fed only that way is missed rather than
-  guessed at.
+  reported. A markup assignment whose value is built at runtime in a way
+  this tool does not recognise (a template interpolation, a function
+  argument, a call) is still reported as `content.dom-html-sink`, at
+  `confidence: low` with an impact sentence that says the source was not
+  established. The trade-off is deliberate: such a finding is more likely to
+  be application-specific rendering code than an injection point, so it
+  ranks below a sink whose runtime source is visible in the same region,
+  but it is reported rather than dropped, because a blind spot is worse than
+  a low-ranked review item.
 - Reporting: Markdown, plain-text and JSON writers with severity, confidence,
   CVSS and verification per finding, grouped into confirmed and potential
   findings, plus coverage, errors, skipped URLs and limitations.
 - CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
   `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
   crawls, runs the checks, writes the report).
-- 446 automated tests on Linux.
+- 449 automated tests on Linux.
 
 ## 3. Not implemented
 
@@ -165,7 +170,7 @@ unexecuted.
 ## 5. Testing gaps
 
 **Which tests skipped where.** On Linux (`os.name != "nt"`, `127.0.0.2`
-bindable) the suite reports `446 passed`, `0 skipped`. Exactly three tests can
+bindable) the suite reports `449 passed`, `0 skipped`. Exactly three tests can
 skip on other platforms, for stated reasons:
 
 | Test | Skips when | Reason |

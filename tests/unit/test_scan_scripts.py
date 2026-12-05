@@ -147,6 +147,39 @@ def test_markup_assigned_from_a_fixed_value_is_not_reported():
     )
 
 
+def test_markup_from_a_template_interpolation_is_reported_as_weak():
+    findings = analyze_script(
+        "function show(name){ panel.innerHTML = `<b>${name}</b>`; }",
+        "https://lab.test/app.js",
+        _record(),
+    )
+    dom = next(f for f in findings if f.check_id == "content.dom-html-sink")
+    assert dom.verification == "POTENTIAL"
+    assert dom.confidence == "low"
+    assert "not established" in dom.impact
+
+
+def test_markup_from_a_function_argument_is_reported_as_weak():
+    findings = analyze_script(
+        "function show(node, html){ node.innerHTML = html; }",
+        "https://lab.test/app.js",
+        _record(),
+    )
+    dom = next(f for f in findings if f.check_id == "content.dom-html-sink")
+    assert dom.confidence == "low"
+    assert "No recognised runtime source" in dom.description
+
+
+def test_a_recognised_source_keeps_the_stronger_confidence():
+    findings = analyze_script(
+        "document.body.innerHTML = decodeURIComponent(location.hash);",
+        "https://lab.test/app.js",
+        _record(),
+    )
+    dom = next(f for f in findings if f.check_id == "content.dom-html-sink")
+    assert dom.confidence == "medium"
+
+
 def test_navigation_to_a_fixed_path_is_not_reported():
     assert "content.open-redirect-sink" not in ids("location.href = '/home';")
 

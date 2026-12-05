@@ -39,6 +39,22 @@ __all__ = ["SINK_RULES", "SinkRule", "analyze_script", "script_references"]
 
 
 @dataclass(frozen=True, slots=True)
+class WeakTier:
+    """What a sink states when its value is built at runtime but no
+    recognised source is in the region.
+
+    The assignment is certain; the attacker's reach is not. Reporting it at a
+    lower confidence keeps a markup sink fed by a function argument or a
+    template interpolation from disappearing, without ranking it beside a
+    sink whose runtime source is visible in the same region.
+    """
+
+    confidence: str
+    description: str
+    impact: str
+
+
+@dataclass(frozen=True, slots=True)
 class SinkRule:
     """One pattern in shipped script, and what it supports claiming.
 
@@ -64,6 +80,10 @@ class SinkRule:
     absent: tuple[re.Pattern[str], ...] = ()
     window: int = 400
     handler: bool = False
+    #: The weaker statement a rule falls back to when its value is built at
+    #: runtime but no declared source matches. ``None`` keeps the rule
+    #: silent in that case.
+    weak: WeakTier | None = None
 
 
 #: Sinks worth reporting. Each states what the code does, not what an attacker
@@ -121,8 +141,23 @@ SINK_RULES: tuple[SinkRule, ...] = (
             re.compile(
                 r"location\.(?:hash|search|href|pathname)|document\.URL|"
                 r"URLSearchParams|decodeURIComponent|localStorage|sessionStorage|"
-                r"\b(?:e|event|evt|msg|message)\.data\b|"
-                r"\$\{\s*[A-Za-z_$][\w$.]*\s*\}"
+                r"\b(?:e|event|evt|msg|message)\.data\b"
+            ),
+        ),
+        weak=WeakTier(
+            confidence="low",
+            description=(
+                "A script shipped by the page assigns markup through "
+                "innerHTML from a value it builds at runtime in the same "
+                "region, such as a template interpolation or a function "
+                "argument. No recognised runtime source for that value was "
+                "found, so whether it can carry attacker-controlled markup "
+                "was not established."
+            ),
+            impact=(
+                "Markup from that value becomes part of the document. No "
+                "recognised source for it was found in this run, so the "
+                "injection is not established and no script was executed."
             ),
         ),
     ),
@@ -249,6 +284,15 @@ _SECRET_REMEDIATION = (
 )
 
 
+#: A value that is only a string literal, so nothing in it is read at
+#: runtime. Concatenation, a call, a template interpolation and a bare
+#: identifier all fall outside it on purpose: those are the values the weak
+#: tier reports instead of dropping.
+_FIXED_VALUE = re.compile(
+    r"\s*(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`$]*`)\s*(?=;|,|\)|\}|\n|$)"
+)
+
+
 _BOUNDARIES = frozenset(" \t\r\n;{}")
 
 
@@ -283,6 +327,12 @@ def _masked_context(text: str, start: int, end: int, *, width: int = 260) -> str
     suffix = "…" if stop < len(text) else ""
     snippet = mask_secrets(text[begin:stop])
     return prefix + " ".join(redact_text(snippet).split()) + suffix
+
+
+def _fixed_value(code: str, match: re.Match[str]) -> bool:
+    """Whether the sink's right-hand side is only a string literal."""
+
+    return bool(_FIXED_VALUE.match(code[match.end() : match.end() + 400]))
 
 
 def _handler_body(code: str, start: int) -> tuple[int, int] | None:
@@ -395,7 +445,7 @@ def analyze_script(
 
     code = _strip_comments(text)
     for rule in SINK_RULES:
-        candidates: list[tuple[bool, int, re.Match[str]]] = []
+        candidates: list[tuple[bool, bool, int, re.Match[str]]] = []
         for match in rule.pattern.finditer(code):
             start, stop = _scope(code, match, rule)
             scope = code[start:stop]
@@ -407,26 +457,40 @@ def analyze_script(
                 pattern.search(scope) for pattern in rule.absent
             ):
                 continue
-            if rule.source and not any(
+            sourced = bool(rule.source) and any(
                 pattern.search(scope) for pattern in rule.source
-            ):
+            )
+            weak = False
+            if rule.source and not sourced:
                 # The rule states a flow between a runtime source and this
-                # sink. Without the source in the same region the assignment
-                # may be a fixed value: code style, not a reachable injection
-                # this run can claim.
-                continue
+                # sink. Without the source in the region the assignment may
+                # be a fixed value — code style — or a value built at
+                # runtime from something this tool does not recognise; the
+                # second is still worth reporting, at a lower confidence.
+                if rule.weak is None or _fixed_value(code, match):
+                    continue
+                weak = True
             candidates.append(
-                (_declaration(code, match), _distance(match, rule, scope, start), match)
+                (
+                    weak,
+                    _declaration(code, match),
+                    _distance(match, rule, scope, start),
+                    match,
+                )
             )
         if not candidates:
             continue
-        # The call beside the query parsing is worth quoting. A definition of
-        # a function that happens to be called ``merge`` proves less than its
-        # use, so a definition only wins when nothing else matches.
-        candidates.sort(key=lambda item: (item[0], item[1], item[2].start()))
-        match = candidates[0][2]
+        # A sink whose source is in its region outranks a weak one; among
+        # equals, a call beside the query parsing is worth quoting, so a
+        # definition only wins when nothing else matches.
+        candidates.sort(
+            key=lambda item: (item[0], item[1], item[2], item[3].start())
+        )
+        weak = candidates[0][0]
+        match = candidates[0][3]
+        tier = rule.weak if weak else None
         evidence = _masked_context(code, match.start(), match.end())
-        if rule.source:
+        if tier is None and rule.source:
             evidence += (
                 " A runtime source for it is read in the same region of "
                 "the script, so both ends of the flow are in shipped code."
@@ -437,12 +501,12 @@ def analyze_script(
                 title=rule.title,
                 severity=rule.severity,
                 url=url,
-                description=rule.description,
+                description=tier.description if tier else rule.description,
                 evidence=evidence,
                 remediation=rule.remediation,
-                confidence=rule.confidence,
+                confidence=tier.confidence if tier else rule.confidence,
                 verification="POTENTIAL",
-                impact=rule.impact,
+                impact=tier.impact if tier else rule.impact,
                 records=(record,),
             )
         )
