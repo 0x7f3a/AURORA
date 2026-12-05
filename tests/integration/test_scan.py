@@ -74,6 +74,11 @@ def test_scan_reports_the_flaws_it_found_and_writes_both_formats(tmp_path, capsy
             "content.sensitive-comment",
             "forms.password-over-http",
             "forms.csrf-token",
+            "content.hardcoded-secret",
+            "content.dom-html-sink",
+            "content.postmessage-sink",
+            "content.client-authorization",
+            "content.open-redirect-sink",
             "xss.reflected",
             "sqli.error-based",
             "exposure.git-config",
@@ -92,9 +97,11 @@ def test_scan_reports_the_flaws_it_found_and_writes_both_formats(tmp_path, capsy
         assert "FINDINGS" in text
         assert str(reports[".md"]) in output
 
-        # A report must never carry a live session value.
+        # A report must never carry a live session value or a published secret.
         assert "s3cr3t-value" not in markdown
         assert "s3cr3t-value" not in text
+        assert "FAKE-API-KEY-1234567890" not in markdown
+        assert "FAKE-API-KEY-1234567890" not in text
 
 
 def test_scan_adds_the_target_to_scope_and_remembers_it(tmp_path, capsys):

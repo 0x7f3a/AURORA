@@ -3,7 +3,10 @@
 Every flaw here is intentional and only exists so the scanner can be checked
 against real responses over a real socket: missing hardening headers, a cookie
 without flags, a reflected parameter, a database error on a quote, a password
-form over plain HTTP, and a handful of exposed files.
+form over plain HTTP, a handful of exposed files, and a script full of planted
+client-side flaws (credential-shaped strings, innerHTML sinks, a message
+handler without an origin check, storage-based authorization and a redirect
+sink in /app.js).
 """
 
 from __future__ import annotations
@@ -16,7 +19,19 @@ from urllib.parse import parse_qs, urlsplit
 __all__ = ["ScanApp"]
 
 _INDEX = """<!doctype html>
-<html><head><title>AURORA scan lab</title></head>
+<html><head><title>AURORA scan lab</title>
+<script src="/app.js"></script>
+<script>
+const CONFIG={apiKey:"FAKE-API-KEY-1234567890",jwtSecret:"secret"};
+const ls={get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}}};
+function readJWT(t){try{return JSON.parse(atob(t.split('.')[1]))}catch(e){return null}}
+const claims=readJWT(ls.get('token',null))||{};
+const admin=claims.role==='admin';
+const h=decodeURIComponent(location.hash.slice(1));
+document.body.innerHTML='<p>'+h+'</p>';
+addEventListener('message',e=>{if(e.data&&e.data.banner){document.body.innerHTML=e.data.banner}});
+</script>
+</head>
 <body>
 <!-- TODO: remove the debug admin endpoint before release -->
 <h1>Scan lab</h1>
@@ -34,6 +49,13 @@ _INDEX = """<!doctype html>
 <p><a href="/go?next=/home">home</a></p>
 <p><a href="/missing-page">broken link</a></p>
 </body></html>
+"""
+
+_APP_JS = """(() => {
+  const params = new URLSearchParams(location.search);
+  const next = params.get('next');
+  if (next) { location.href = next; }
+})();
 """
 
 
@@ -57,6 +79,8 @@ class _Handler(BaseHTTPRequestHandler):
                 content_type="text/html; charset=utf-8",
                 extra=(("Set-Cookie", "sessionid=s3cr3t-value; Path=/"),),
             )
+        elif route == "/app.js":
+            self._send(200, _APP_JS, content_type="application/javascript")
         elif route == "/search":
             value = query.get("q", [""])[0]
             body = (
