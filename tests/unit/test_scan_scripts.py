@@ -128,3 +128,84 @@ def test_every_secret_in_the_snippet_is_masked():
     assert "FAKE-API-KEY-1234567890" not in secret.evidence
     assert "sk_test_FAKE0000000000000000" not in secret.evidence
     assert "Stripe secret key" in secret.description
+
+
+def test_a_short_placeholder_value_is_still_masked_in_the_snippet():
+    findings = analyze_script(
+        'const c={jwtSecret:"secret", apiKey:"FAKE-API-KEY-1234567890"};',
+        "https://lab.test/app.js",
+        _record(),
+    )
+    secret = next(f for f in findings if f.check_id == "content.hardcoded-secret")
+    assert '"secret"' not in secret.evidence
+    assert '<redacted>' in secret.evidence
+
+
+def test_markup_assigned_from_a_fixed_value_is_not_reported():
+    assert "content.dom-html-sink" not in ids(
+        "document.body.innerHTML = '<b>ready</b>';"
+    )
+
+
+def test_navigation_to_a_fixed_path_is_not_reported():
+    assert "content.open-redirect-sink" not in ids("location.href = '/home';")
+
+
+def test_a_runtime_source_far_from_the_sink_does_not_complete_the_flow():
+    filler = "const padding = 1;\n" * 40
+    assert "content.open-redirect-sink" not in ids(
+        "location.href = '/home';\n" + filler + "const q = location.search;\n"
+    )
+
+
+def test_origin_check_outside_the_handler_does_not_suppress_the_message_sink():
+    text = (
+        "const origin = 'https://app.test';\n"
+        "addEventListener('message', e => { document.body.innerHTML = e.data; });"
+    )
+    assert "content.postmessage-sink" in ids(text)
+
+
+def test_a_library_merge_call_is_not_reported():
+    assert "content.prototype-merge" not in ids("utils.merge(state, qsToObj(qs));")
+
+
+def test_the_merge_call_beside_query_parsing_is_the_one_quoted():
+    text = (
+        "function merge(t,s){for(const k in s){t[k]=t[k]}return t}\n"
+        + "const padding = 1;\n" * 10
+        + "const s = merge({theme:'light'}, qsToObj(location.hash));\n"
+    )
+    finding = next(
+        f
+        for f in analyze_script(text, "https://lab.test/app.js", _record())
+        if f.check_id == "content.prototype-merge"
+    )
+    assert "theme:'light'" in finding.evidence
+
+
+def test_evidence_starts_and_ends_on_token_edges():
+    text = (
+        "const routes = {home: () => '<h1>home</h1>'};\n"
+        + "const padding = 1;\n" * 40
+        + "document.body.innerHTML = decodeURIComponent(location.hash);\n"
+    )
+    findings = analyze_script(text, "https://lab.test/app.js", _record())
+    dom = next(f for f in findings if f.check_id == "content.dom-html-sink")
+    assert dom.evidence.startswith("…")
+    assert "innerHTML" in dom.evidence
+    assert "decodeURIComponent" in dom.evidence
+
+
+def test_jwt_finding_does_not_claim_the_server_side_was_checked():
+    finding = next(
+        f
+        for f in analyze_script(
+            "const claims = JSON.parse(atob(token.split('.')[1]));",
+            "https://lab.test/app.js",
+            _record(),
+        )
+        if f.check_id == "content.jwt-client-side"
+    )
+    assert "verifies the signature" not in finding.description
+    assert "was not tested" in finding.description

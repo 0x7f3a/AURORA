@@ -11,6 +11,14 @@ separation between detection and effect as the rest of the tool:
   an authorization decision) is observed code, so the finding is ``POTENTIAL``:
   the run did not execute it and cannot show the effect.
 
+A sink is judged on a bounded region around it — the registered handler's body,
+or a window of the surrounding script — never on the whole file: a page ships a
+single large script, and an unrelated ``innerHTML`` elsewhere in it says
+nothing about the value a particular assignment receives. A rule that names a
+runtime source is skipped when that source is not in the same region, because
+an assignment of a fixed value is code style rather than a flow this tool can
+claim.
+
 Only same-origin script files are fetched, through the enforcing transport, so
 the scope policy, the request budget and the rate limiter apply exactly as they
 do everywhere else.
@@ -21,7 +29,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from aurora.assessment.checks import secret_matches
+from aurora.assessment.checks import mask_secrets, secret_matches
 from aurora.assessment.models import Evidence, Finding, Severity
 from aurora.errors import AuroraError
 from aurora.observability.redaction import redact_text
@@ -34,10 +42,13 @@ __all__ = ["SINK_RULES", "SinkRule", "analyze_script", "script_references"]
 class SinkRule:
     """One pattern in shipped script, and what it supports claiming.
 
-    ``pattern`` is the sink itself. ``support`` patterns must all match
-    somewhere in the same script, ``source`` patterns record whether a runtime
-    source is read in the same script, and ``absent`` patterns disqualify the
-    finding (for example an origin check next to a message handler).
+    ``pattern`` is the sink itself. ``support`` patterns must all match in the
+    region around it, ``source`` patterns record whether a runtime source is
+    read there — a rule that declares one is skipped without it — and
+    ``absent`` patterns disqualify the finding (for example an origin check
+    inside the message handler). ``window`` is how far either side of the
+    match that region reaches; ``handler`` narrows it to the body of the
+    handler registered at the match.
     """
 
     check_id: str
@@ -51,6 +62,8 @@ class SinkRule:
     support: tuple[re.Pattern[str], ...] = ()
     source: tuple[re.Pattern[str], ...] = ()
     absent: tuple[re.Pattern[str], ...] = ()
+    window: int = 400
+    handler: bool = False
 
 
 #: Sinks worth reporting. Each states what the code does, not what an attacker
@@ -62,10 +75,12 @@ SINK_RULES: tuple[SinkRule, ...] = (
         severity=Severity.MEDIUM,
         confidence="high",
         pattern=re.compile(r"""(?i)addEventListener\s*\(\s*["']message["']"""),
+        handler=True,
         description=(
-            "The served script listens for window messages and assigns message "
-            "data to innerHTML. The handler carries no origin check, so any "
-            "window that can post to this page can put markup into it."
+            "The served script listens for window messages and its handler "
+            "assigns message data to innerHTML. No origin check appears in "
+            "that handler, so any window that can post to this page can put "
+            "markup into it."
         ),
         impact=(
             "A message from another window reaches markup in this page. The run "
@@ -89,13 +104,14 @@ SINK_RULES: tuple[SinkRule, ...] = (
         pattern=re.compile(r"\binnerHTML\s*="),
         description=(
             "A script shipped by the page assigns markup through innerHTML "
-            "from a value it reads at runtime, so markup in that value becomes "
-            "part of the document."
+            "from a value it also reads at runtime in the same region, so "
+            "markup in that value becomes part of the document."
         ),
         impact=(
-            "Markup from that value runs as script in this origin. No script "
-            "was executed by this run, so the sink is observed in shipped code "
-            "and the injection was not demonstrated."
+            "Markup from that value becomes part of the document, and injected "
+            "markup executes as script in this origin. No script was executed "
+            "by this run, so both ends of the flow are observed in shipped "
+            "code and the injection was not demonstrated."
         ),
         remediation=(
             "Build DOM nodes with createElement/textContent, or sanitise the "
@@ -104,7 +120,9 @@ SINK_RULES: tuple[SinkRule, ...] = (
         source=(
             re.compile(
                 r"location\.(?:hash|search|href|pathname)|document\.URL|"
-                r"URLSearchParams|decodeURIComponent|localStorage|sessionStorage"
+                r"URLSearchParams|decodeURIComponent|localStorage|sessionStorage|"
+                r"\b(?:e|event|evt|msg|message)\.data\b|"
+                r"\$\{\s*[A-Za-z_$][\w$.]*\s*\}"
             ),
         ),
     ),
@@ -117,9 +135,9 @@ SINK_RULES: tuple[SinkRule, ...] = (
             r"location\.(?:href\s*=|assign\s*\(|replace\s*\()|window\.location\s*="
         ),
         description=(
-            "The script assigns a value read at runtime to the browser "
-            "location. If that value is attacker-influenced, the visitor can "
-            "be sent to another origin."
+            "The script assigns a value read at runtime in the same region to "
+            "the browser location. If that value is attacker-influenced, the "
+            "visitor can be sent to another origin."
         ),
         impact=(
             "The run did not cause a navigation, so no redirect was "
@@ -170,12 +188,14 @@ SINK_RULES: tuple[SinkRule, ...] = (
         confidence="medium",
         pattern=re.compile(r"\batob\s*\([^)]*split\s*\(\s*[\"']\.[\"']"),
         description=(
-            "The script decodes the JWT payload itself and reads its claims "
-            "locally; nothing in the page verifies the signature."
+            "The script decodes the JWT payload itself and reads its claims in "
+            "the browser beside that decode. Whether the server also verifies "
+            "the token was not tested."
         ),
         impact=(
-            "A token the page cannot verify is only as trustworthy as whoever "
-            "supplied it. No token was forged or replayed by this run."
+            "A claim the browser decoded itself is only as trustworthy as "
+            "whoever supplied the token. No token was forged or replayed by "
+            "this run."
         ),
         remediation=(
             "Keep token verification on the server and never gate privileged "
@@ -188,11 +208,11 @@ SINK_RULES: tuple[SinkRule, ...] = (
         title="Query parameters are merged into an object without a prototype guard",
         severity=Severity.LOW,
         confidence="medium",
-        pattern=re.compile(r"\bmerge\s*\("),
+        pattern=re.compile(r"(?<!\.)\bmerge\s*\("),
         description=(
-            "The script merges query parameters into a plain object and renders "
-            "the result. A key such as __proto__ would change every object in "
-            "the page rather than one property."
+            "The script merges a runtime value into a plain object without a "
+            "prototype guard and renders the result. A key such as __proto__ "
+            "would change every object in the page rather than one property."
         ),
         impact=(
             "Prototype pollution can change behaviour far from the merge site. "
@@ -229,13 +249,90 @@ _SECRET_REMEDIATION = (
 )
 
 
-def _context(text: str, needle: str, *, width: int = 180) -> str:
-    index = text.find(needle)
-    if index < 0:
-        start = 0
-    else:
-        start = max(0, index - width // 3)
-    return " ".join(redact_text(text[start : start + width]).split())
+_BOUNDARIES = frozenset(" \t\r\n;{}")
+
+
+def _left_boundary(text: str, index: int) -> int:
+    """Move *index* back to the start of the token it falls inside."""
+
+    while index > 0 and text[index - 1] not in _BOUNDARIES:
+        index -= 1
+    return index
+
+
+def _right_boundary(text: str, index: int) -> int:
+    """Move *index* forward to the end of the token it falls inside."""
+
+    while index < len(text) and text[index] not in _BOUNDARIES:
+        index += 1
+    return index
+
+
+def _masked_context(text: str, start: int, end: int, *, width: int = 260) -> str:
+    """A masked snippet around ``text[start:end]`` cut on token edges.
+
+    Cutting at a fixed offset produced snippets that began in the middle of an
+    identifier and ended in the middle of a call, which reads as a broken quote
+    and hides what the enclosing statement does. Every credential-shaped value
+    in the region is masked, including placeholders.
+    """
+
+    begin = _left_boundary(text, max(0, start - width // 3))
+    stop = _right_boundary(text, min(len(text), begin + width))
+    prefix = "…" if begin > 0 else ""
+    suffix = "…" if stop < len(text) else ""
+    snippet = mask_secrets(text[begin:stop])
+    return prefix + " ".join(redact_text(snippet).split()) + suffix
+
+
+def _handler_body(code: str, start: int) -> tuple[int, int] | None:
+    """The balanced ``{...}`` body of the handler registered after *start*."""
+
+    opening = code.find("{", start)
+    if opening < 0:
+        return None
+    depth = 0
+    for index in range(opening, len(code)):
+        character = code[index]
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return opening, index + 1
+    return None
+
+
+def _scope(code: str, match: re.Match[str], rule: SinkRule) -> tuple[int, int]:
+    """The region a rule is judged on: its handler body or a bounded window."""
+
+    if rule.handler:
+        body = _handler_body(code, match.end())
+        if body is not None:
+            return body
+        # A concise handler (no braces) still has to be judged, so fall back
+        # to a narrow window after the registration.
+        return match.end(), match.end() + rule.window
+    return max(0, match.start() - rule.window), match.end() + rule.window
+
+
+def _declaration(code: str, match: re.Match[str]) -> bool:
+    """Whether the match is a function definition rather than a call."""
+
+    head = code[max(0, match.start() - 12) : match.start()].rstrip()
+    return head.endswith("function")
+
+
+def _distance(
+    match: re.Match[str], rule: SinkRule, scope: str, scope_start: int
+) -> int:
+    """How close the rule's other end is to this match, in characters."""
+
+    best = len(scope) + 1
+    for pattern in rule.source or rule.support:
+        for found in pattern.finditer(scope):
+            best = min(best, abs(scope_start + found.start() - match.start()))
+    return best
 
 
 _COMMENTS = re.compile(r"(?m)(?<=\s)//[^\n]*|^//[^\n]*|/\*.*?\*/", re.DOTALL)
@@ -268,12 +365,16 @@ def analyze_script(
     secrets = secret_matches(text)
     if secrets:
         labels = list(dict.fromkeys(shape for shape, _value in secrets))
-        # Mask the whole script before cutting the snippet, so a value that
-        # falls on the window edge is redacted too instead of half-printed.
-        masked_text = text
-        for _shape, value in secrets:
-            masked_text = masked_text.replace(value, "<redacted>")
-        evidence = _context(masked_text, "<redacted>")
+        # Mask the whole region around the first reported value, not only the
+        # values that were reported: a value under a credential-named key is
+        # masked even when it is too short or too placeholder-like to report.
+        first_value = secrets[0][1]
+        index = text.find(first_value)
+        evidence = _masked_context(
+            text,
+            index if index >= 0 else 0,
+            index + len(first_value) if index >= 0 else 0,
+        )
         findings.append(
             Finding(
                 check_id="content.hardcoded-secret",
@@ -294,22 +395,41 @@ def analyze_script(
 
     code = _strip_comments(text)
     for rule in SINK_RULES:
-        match = rule.pattern.search(code)
-        if match is None:
+        candidates: list[tuple[bool, int, re.Match[str]]] = []
+        for match in rule.pattern.finditer(code):
+            start, stop = _scope(code, match, rule)
+            scope = code[start:stop]
+            if rule.support and not all(
+                pattern.search(scope) for pattern in rule.support
+            ):
+                continue
+            if rule.absent and any(
+                pattern.search(scope) for pattern in rule.absent
+            ):
+                continue
+            if rule.source and not any(
+                pattern.search(scope) for pattern in rule.source
+            ):
+                # The rule states a flow between a runtime source and this
+                # sink. Without the source in the same region the assignment
+                # may be a fixed value: code style, not a reachable injection
+                # this run can claim.
+                continue
+            candidates.append(
+                (_declaration(code, match), _distance(match, rule, scope, start), match)
+            )
+        if not candidates:
             continue
-        if rule.support and not all(
-            pattern.search(code) for pattern in rule.support
-        ):
-            continue
-        if rule.absent and any(
-            pattern.search(code) for pattern in rule.absent
-        ):
-            continue
-        evidence = _context(text, match.group(0))
-        if rule.source and any(pattern.search(code) for pattern in rule.source):
+        # The call beside the query parsing is worth quoting. A definition of
+        # a function that happens to be called ``merge`` proves less than its
+        # use, so a definition only wins when nothing else matches.
+        candidates.sort(key=lambda item: (item[0], item[1], item[2].start()))
+        match = candidates[0][2]
+        evidence = _masked_context(code, match.start(), match.end())
+        if rule.source:
             evidence += (
-                " A runtime source for it is read in the same script, so both "
-                "ends of the flow are in shipped code."
+                " A runtime source for it is read in the same region of "
+                "the script, so both ends of the flow are in shipped code."
             )
         findings.append(
             Finding(
