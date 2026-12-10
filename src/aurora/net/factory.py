@@ -13,9 +13,10 @@ use.
 from __future__ import annotations
 
 import ssl
-from typing import Any
+from typing import Any, Mapping
 
 from aurora.config.models import NetworkLimits, RunLimits
+from aurora.net.cookies import CookieIdentity
 from aurora.net.protocol import HttpFetcher
 from aurora.net.resolver import Resolver
 from aurora.scope.policy import ScopePolicy
@@ -48,6 +49,8 @@ def create_client(
     user_agent: str,
     resolver: Resolver | None = None,
     verify: bool | str | ssl.SSLContext = True,
+    identities: Mapping[str, CookieIdentity] | None = None,
+    default_identity: str | None = None,
     **kwargs: Any,
 ) -> HttpFetcher:
     """Build the best available transport for these limits."""
@@ -62,6 +65,8 @@ def create_client(
             user_agent=user_agent,
             resolver=resolver,
             verify=verify,
+            identities=identities,
+            default_identity=default_identity,
             **kwargs,
         )
 
@@ -74,5 +79,7 @@ def create_client(
         user_agent=user_agent,
         resolver=resolver,
         verify=verify,
+        identities=identities,
+        default_identity=default_identity,
         **kwargs,
     )

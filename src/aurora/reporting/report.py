@@ -40,9 +40,12 @@ __all__ = [
 ]
 
 _LIMITATIONS = (
-    "Only GET requests are sent. No form is submitted, no authentication is "
-    "performed and no JavaScript is executed, so findings that need a session or "
-    "client-side rendering are out of reach.",
+    "Only GET is sent unless the operator asks for it: a POST is used only by "
+    "the opt-in form replay, only to the origin of a discovered form, only when "
+    "the form carries an anti-CSRF token, and never to a password field. "
+    "AURORA does not log in: a session is supplied as a cookie jar. No "
+    "JavaScript is executed, so findings that need client-side rendering are "
+    "out of reach.",
     "Validation confirms the effect it probes and nothing further: a traversal "
     "finding reproduces the read of one well-known file, an error-based SQL "
     "injection finding reproduces a database error, an open redirect finding "
@@ -203,6 +206,10 @@ def render_markdown(result: ScanResult, context: ReportContext) -> str:
         lines.append("- none — the target did not return a usable response")
     lines.append("")
 
+    if result.activity:
+        lines.extend(["Activity (state-changing actions taken):", ""])
+        lines.extend([f"- {item}" for item in result.activity])
+        lines.append("")
     if result.skipped:
         lines.extend(["Skipped (scope or redirect refusal):", ""])
         lines.extend([f"- {item}" for item in result.skipped])
@@ -297,6 +304,10 @@ def render_text(result: ScanResult, context: ReportContext) -> str:
     lines.extend(["COVERAGE", "-" * 8, f"pages fetched: {len(result.pages)}"])
     for page in result.pages or ["none"]:
         lines.append(f"  {page}")
+    if result.activity:
+        lines.append(f"activity: {len(result.activity)}")
+        for item in result.activity:
+            lines.append(f"  {item}")
     if result.skipped:
         lines.append(f"skipped: {len(result.skipped)}")
         for item in result.skipped:
@@ -377,6 +388,7 @@ def render_json(result: ScanResult, context: ReportContext) -> str:
             "pages": list(result.pages),
             "skipped": list(result.skipped),
             "errors": list(result.errors),
+            "activity": list(result.activity),
         },
         "limitations": list(_LIMITATIONS),
     }

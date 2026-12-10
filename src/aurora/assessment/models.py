@@ -194,6 +194,9 @@ class ScanResult:
     skipped: tuple[str, ...]
     requests_made: int
     passive_only: bool
+    #: State-changing actions taken on the operator's behalf (form replays),
+    #: recorded so a run never hides what it wrote.
+    activity: tuple[str, ...] = ()
 
 
 def count_by_severity(findings: tuple[Finding, ...] | list[Finding]) -> dict[Severity, int]:

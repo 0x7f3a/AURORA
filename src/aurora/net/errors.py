@@ -17,6 +17,7 @@ __all__ = [
     "HeaderLimitExceeded",
     "NetworkError",
     "RequestTimedOut",
+    "RequestTooLarge",
     "ResolutionError",
     "ResponseTooLarge",
     "ScopeViolation",
@@ -41,6 +42,10 @@ class AddressNotAllowed(NetworkError):
 
 class ResolutionError(NetworkError):
     """The host could not be resolved."""
+
+
+class RequestTooLarge(NetworkError):
+    """The request body exceeds the configured cap."""
 
 
 class ResponseTooLarge(NetworkError):

@@ -42,11 +42,13 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
 from aurora.assessment import checks, clientside, dedup
+from aurora.assessment.authorization import compare_identities
+from aurora.assessment.forms import replay as replay_forms
 from aurora.assessment.models import Evidence, Finding, ScanResult
 from aurora.discovery.crawler import Page, crawl, decode_body
 from aurora.errors import AuroraError
 from aurora.net.errors import BudgetExhausted
-from aurora.net.protocol import HttpFetcher
+from aurora.net.protocol import HttpFetcher, IdentityFetcher
 from aurora.observability.redaction import redact_url
 from aurora.scope.policy import ScopePolicy
 from aurora.scope.urls import NormalizedURL, normalize_url
@@ -66,6 +68,11 @@ class ScanOptions:
     max_pages: int = 20
     max_active_requests: int = 60
     active: bool = True
+    #: A second cookie-jar identity to compare collected pages against.
+    compare_identity: str | None = None
+    #: Replay a discovered form with and without its anti-CSRF token.
+    submit_forms: bool = False
+    max_form_submissions: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,8 +148,14 @@ async def _active_checks(
         parameter: _ParameterTarget,
         label: str,
         run: Callable[[], Awaitable[Finding | None]],
+        *,
+        cost: int = 1,
     ) -> Finding | None:
-        """Run one probe, charging the budget whether or not it succeeds."""
+        """Run one probe, charging its requests whether or not it succeeds.
+
+        ``cost`` is the number of requests the probe sends, so a two-request
+        probe cannot quietly take the budget a one-request probe declared.
+        """
 
         nonlocal budget
         notify(f"probe  {parameter.url.to_url()} → {parameter.name} ({label})")
@@ -151,10 +164,10 @@ async def _active_checks(
         except BudgetExhausted:
             raise
         except AuroraError as exc:
-            budget -= 1
+            budget -= cost
             errors.append(f"{parameter.url.to_url()}: {exc}")
             return None
-        budget -= 1
+        budget -= cost
         return result
 
     baselines: dict[str, str] = {}
@@ -175,24 +188,37 @@ async def _active_checks(
 
         kind = checks.parameter_kind(parameter.name, parameter.value)
         baseline_body = baselines[url_text]
-        probes: list[tuple[str, Callable[[], Awaitable[Finding | None]]]] = [
+        probes: list[tuple[str, int, Callable[[], Awaitable[Finding | None]]]] = [
             (
                 "reflection",
+                1,
                 lambda p=parameter: checks.probe_reflection(  # noqa: B023 - bound per iteration
                     fetcher, p.url, p.index, p.name
                 ),
             ),
             (
                 "database",
+                1,
                 lambda p=parameter, body=baseline_body: checks.probe_sql_error(  # noqa: B023
                     fetcher, p.url, p.index, p.name, body
                 ),
             ),
         ]
-        if kind == "path":
+        if kind == "identifier":
+            probes.append(
+                (
+                    "object-reference",
+                    1,
+                    lambda p=parameter, body=baseline_body: checks.probe_object_reference(  # noqa: B023
+                        fetcher, p.url, p.index, p.name, body
+                    ),
+                )
+            )
+        elif kind == "path":
             probes.append(
                 (
                     "traversal",
+                    1,
                     lambda p=parameter, body=baseline_body: checks.probe_path_traversal(  # noqa: B023
                         fetcher, p.url, p.index, p.name, body
                     ),
@@ -202,24 +228,110 @@ async def _active_checks(
             probes.append(
                 (
                     "redirect",
+                    1,
                     lambda p=parameter: checks.probe_open_redirect(  # noqa: B023
                         fetcher, p.url, p.index, p.name
                     ),
                 )
             )
+        elif kind != "identifier":
+            probes.append(
+                (
+                    "template",
+                    1,
+                    lambda p=parameter, body=baseline_body: checks.probe_template_injection(  # noqa: B023
+                        fetcher, p.url, p.index, p.name, body
+                    ),
+                )
+            )
 
-        for label, probe in probes:
-            if budget < 1:
+        found: list[Finding] = []
+        for label, cost, probe in probes:
+            if budget < cost:
                 errors.append(exhausted)
                 break
             try:
-                finding = await validate(parameter, label, probe)
+                finding = await validate(parameter, label, probe, cost=cost)
             except BudgetExhausted:
                 break
             if finding is not None:
-                findings.append(finding)
+                found.append(finding)
+
+        # The true/false pair only runs when the error message did not already
+        # settle the question, so a parameter costs two extra requests at most.
+        if (
+            kind != "path"
+            and not any(item.check_id.startswith("sqli.") for item in found)
+            and budget >= 2
+        ):
+            try:
+                finding = await validate(
+                    parameter,
+                    "boolean-differential",
+                    lambda p=parameter, body=baseline_body: (  # noqa: B023
+                        checks.probe_sql_boolean_differential(
+                            fetcher, p.url, p.index, p.name, body
+                        )
+                    ),
+                    cost=2,
+                )
+            except BudgetExhausted:
+                finding = None
+            if finding is not None:
+                found.append(finding)
+
+        findings.extend(found)
         if budget < 1:
             break
+
+    # Records addressed by number in the path: /users/12 → /users/13. These
+    # never appear as a parameter, so they are collected separately and capped.
+    path_targets: list[NormalizedURL] = []
+    seen_paths: set[str] = set()
+    for page in pages:
+        for link in (page.url, *page.document.links):
+            try:
+                candidate = normalize_url(link, base=page.final_url)
+            except AuroraError:
+                continue
+            if not checks.has_object_path(candidate.path):
+                continue
+            key = candidate.to_url()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            path_targets.append(candidate)
+            if len(path_targets) >= 3:
+                break
+        if len(path_targets) >= 3:
+            break
+
+    for candidate in path_targets:
+        if budget < 2:
+            break
+        try:
+            baseline = await fetch(candidate.to_url())
+        except BudgetExhausted as exc:
+            errors.append(str(exc))
+            break
+        except AuroraError as exc:
+            errors.append(f"{candidate.to_url()}: {exc}")
+            continue
+        if baseline.status_code != 200:
+            continue
+        baseline_body = baseline.body.decode("latin-1", "replace")
+        try:
+            finding = await validate(
+                _ParameterTarget(url=candidate, index=0, name="path", value=""),
+                "object-reference",
+                lambda c=candidate, body=baseline_body: (  # noqa: B023
+                    checks.probe_object_reference_path(fetcher, c, body)
+                ),
+            )
+        except BudgetExhausted:
+            break
+        if finding is not None:
+            findings.append(finding)
 
     try:
         exposed, exposure_errors = await checks.probe_sensitive_paths(fetcher, target)
@@ -348,6 +460,38 @@ async def run_scan(
         findings.extend(active_findings)
         errors.extend(active_errors)
 
+    activity: list[str] = []
+    if options.active and options.compare_identity and crawled.pages:
+        if isinstance(fetcher, IdentityFetcher):
+            notify(f"compare  collected pages as {options.compare_identity}")
+            compare_findings, compare_errors = await compare_identities(
+                fetcher,
+                crawled.pages,
+                identity=options.compare_identity,
+                limit=12,
+                on_event=notify,
+            )
+            findings.extend(compare_findings)
+            errors.extend(compare_errors)
+        else:
+            errors.append(
+                "authorization differential skipped: this transport has no "
+                "identity support"
+            )
+
+    if options.submit_forms and crawled.pages:
+        notify("submit  discovered forms (token replay)")
+        form_findings, form_errors, replayed = await replay_forms(
+            fetcher,
+            crawled.pages,
+            limit=max(0, options.max_form_submissions),
+            marker_prefix=f"aurora-{int(time.time())}",
+            on_event=notify,
+        )
+        findings.extend(form_findings)
+        errors.extend(form_errors)
+        activity.extend(replayed)
+
     unique = dedup.deduplicate(findings)
     calibrated = scoring.calibrate(unique)
     scored = scoring.apply(calibrated)
@@ -368,6 +512,7 @@ async def run_scan(
         skipped=crawled.skipped,
         requests_made=0,
         passive_only=not options.active,
+        activity=tuple(activity),
     )
 
 

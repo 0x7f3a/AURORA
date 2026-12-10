@@ -10,7 +10,8 @@ Before a run, the operator must be able to state:
 - who authorised the assessment,
 - which hosts, ports and paths are in scope,
 - the testing window,
-- which classes of testing are permitted (safe checks only, at this stage).
+- which classes of testing are permitted (safe checks, supplied-session
+  analysis, the identity differential, an opt-in form replay, at this stage).
 
 Scope configuration and target allowlists are enforced by the tool (Phase 4);
 they do not replace the operator's own authorisation.
@@ -20,11 +21,16 @@ they do not replace the operator's own authorisation.
 By design and by policy, AURORA 0.1 does not implement:
 
 - denial-of-service or load testing,
-- destructive requests (deletion, state corruption),
+- deletion or bulk state corruption (a form replay is opt-in, writes one
+  marked value, and is listed in the report's Activity section),
 - persistence or installed implants,
 - credential theft, password spraying or brute force,
 - evasion, obfuscation or stealth,
 - automated exploitation or destructive payload execution,
+- logging in, or submitting a username or password (a session is supplied as
+  a cookie jar),
+- an out-of-band callback listener, so SSRF, blind XXE and blind injection
+  are not tested,
 - unbounded crawling or unbounded request generation.
 
 Requests are rate-limited, size-capped, time-bounded, and cancellable by
@@ -63,7 +69,9 @@ hostname preserved for `Host` and TLS SNI. The evidence and its remaining gaps
 | Item | Current behaviour |
 |---|---|
 | Credentials in logs | Redacted by a logging filter on every handler (`Authorization`, cookies, URL userinfo, common token query keys) |
-| Credentials in reports | No report generator exists yet; redaction helpers are ready for it |
+| Credentials in reports | Finding evidence quotes URLs and statuses, never headers or cookie values; the report is rendered from redacted records |
+| Session cookie jars | Read from the operator's path at start-up; never copied into the workspace, logged or reported |
+| Form replay values | One unique `aurora-<timestamp>-N` marker per text field; hidden fields keep the page's own value; never a password |
 | Workspace permissions | POSIX directories `0700`, config `0600`; Windows ACLs are **not** managed by AURORA |
 | Database encryption | None. The SQLite file is plaintext at rest |
 | Secrets in the database | None are stored deliberately; the schema has no credential column |

@@ -52,6 +52,7 @@ class NetworkLimits(Model):
         "read_timeout_seconds": Field("float", default=15.0, gt=0, le=120),
         "total_timeout_seconds": Field("float", default=30.0, gt=0, le=600),
         "max_response_bytes": Field("int", default=4 * 1024 * 1024, ge=1024, le=64 * 1024 * 1024),
+        "max_request_bytes": Field("int", default=64 * 1024, ge=1024, le=4 * 1024 * 1024),
         "max_header_bytes": Field("int", default=64 * 1024, ge=1024, le=1024 * 1024),
         "max_redirects": Field("int", default=5, ge=0, le=20),
         "max_concurrency": Field("int", default=8, ge=1, le=64),
