@@ -76,6 +76,12 @@ def test_scan_compares_two_identities_and_replays_the_token_form(tmp_path, capsy
         assert "access-control.differential" in markdown
         assert "forms.csrf-not-enforced" in markdown
         assert "ssti.expression-evaluated" in markdown
+        # A counter in a query parameter and one in the path are both stepped.
+        assert "idor.object-reference" in markdown
+        # A tautology returns the baseline result, a contradiction does not.
+        assert "sqli.boolean-differential" in markdown
+        # The record contents are summarised, never quoted.
+        assert "owner: bob" not in markdown
         # The form whose server validates the token is the healthy case and is
         # recorded as activity, not as a finding.
         assert "the token is validated" in markdown

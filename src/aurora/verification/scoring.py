@@ -41,6 +41,20 @@ VECTORS: dict[str, tuple[str, str]] = {
         "That is the condition for reading arbitrary data from it; no data was "
         "read and no write was attempted.",
     ),
+    "sqli.boolean-differential": (
+        "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "A tautology and a contradiction in this value return different results, "
+        "so the value is read as SQL rather than passed as a parameter. That is "
+        "the condition for reading arbitrary data from the database; no data "
+        "outside the rendered pages was read and no write was attempted.",
+    ),
+    "idor.object-reference": (
+        "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+        "A client with no session reached another record by counting identifiers. "
+        "Whether that record belongs to a different user, and whether the "
+        "endpoint authorizes per user, was not established: the run did not sign "
+        "in and did not read the record's contents.",
+    ),
     "lfi.path-traversal": (
         "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
         "A traversal sequence in this parameter returns a file from outside the "

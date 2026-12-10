@@ -148,8 +148,14 @@ async def _active_checks(
         parameter: _ParameterTarget,
         label: str,
         run: Callable[[], Awaitable[Finding | None]],
+        *,
+        cost: int = 1,
     ) -> Finding | None:
-        """Run one probe, charging the budget whether or not it succeeds."""
+        """Run one probe, charging its requests whether or not it succeeds.
+
+        ``cost`` is the number of requests the probe sends, so a two-request
+        probe cannot quietly take the budget a one-request probe declared.
+        """
 
         nonlocal budget
         notify(f"probe  {parameter.url.to_url()} → {parameter.name} ({label})")
@@ -158,10 +164,10 @@ async def _active_checks(
         except BudgetExhausted:
             raise
         except AuroraError as exc:
-            budget -= 1
+            budget -= cost
             errors.append(f"{parameter.url.to_url()}: {exc}")
             return None
-        budget -= 1
+        budget -= cost
         return result
 
     baselines: dict[str, str] = {}
@@ -182,24 +188,37 @@ async def _active_checks(
 
         kind = checks.parameter_kind(parameter.name, parameter.value)
         baseline_body = baselines[url_text]
-        probes: list[tuple[str, Callable[[], Awaitable[Finding | None]]]] = [
+        probes: list[tuple[str, int, Callable[[], Awaitable[Finding | None]]]] = [
             (
                 "reflection",
+                1,
                 lambda p=parameter: checks.probe_reflection(  # noqa: B023 - bound per iteration
                     fetcher, p.url, p.index, p.name
                 ),
             ),
             (
                 "database",
+                1,
                 lambda p=parameter, body=baseline_body: checks.probe_sql_error(  # noqa: B023
                     fetcher, p.url, p.index, p.name, body
                 ),
             ),
         ]
-        if kind == "path":
+        if kind == "identifier":
+            probes.append(
+                (
+                    "object-reference",
+                    1,
+                    lambda p=parameter, body=baseline_body: checks.probe_object_reference(  # noqa: B023
+                        fetcher, p.url, p.index, p.name, body
+                    ),
+                )
+            )
+        elif kind == "path":
             probes.append(
                 (
                     "traversal",
+                    1,
                     lambda p=parameter, body=baseline_body: checks.probe_path_traversal(  # noqa: B023
                         fetcher, p.url, p.index, p.name, body
                     ),
@@ -209,33 +228,110 @@ async def _active_checks(
             probes.append(
                 (
                     "redirect",
+                    1,
                     lambda p=parameter: checks.probe_open_redirect(  # noqa: B023
                         fetcher, p.url, p.index, p.name
                     ),
                 )
             )
-        else:
+        elif kind != "identifier":
             probes.append(
                 (
                     "template",
+                    1,
                     lambda p=parameter, body=baseline_body: checks.probe_template_injection(  # noqa: B023
                         fetcher, p.url, p.index, p.name, body
                     ),
                 )
             )
 
-        for label, probe in probes:
-            if budget < 1:
+        found: list[Finding] = []
+        for label, cost, probe in probes:
+            if budget < cost:
                 errors.append(exhausted)
                 break
             try:
-                finding = await validate(parameter, label, probe)
+                finding = await validate(parameter, label, probe, cost=cost)
             except BudgetExhausted:
                 break
             if finding is not None:
-                findings.append(finding)
+                found.append(finding)
+
+        # The true/false pair only runs when the error message did not already
+        # settle the question, so a parameter costs two extra requests at most.
+        if (
+            kind != "path"
+            and not any(item.check_id.startswith("sqli.") for item in found)
+            and budget >= 2
+        ):
+            try:
+                finding = await validate(
+                    parameter,
+                    "boolean-differential",
+                    lambda p=parameter, body=baseline_body: (  # noqa: B023
+                        checks.probe_sql_boolean_differential(
+                            fetcher, p.url, p.index, p.name, body
+                        )
+                    ),
+                    cost=2,
+                )
+            except BudgetExhausted:
+                finding = None
+            if finding is not None:
+                found.append(finding)
+
+        findings.extend(found)
         if budget < 1:
             break
+
+    # Records addressed by number in the path: /users/12 → /users/13. These
+    # never appear as a parameter, so they are collected separately and capped.
+    path_targets: list[NormalizedURL] = []
+    seen_paths: set[str] = set()
+    for page in pages:
+        for link in (page.url, *page.document.links):
+            try:
+                candidate = normalize_url(link, base=page.final_url)
+            except AuroraError:
+                continue
+            if not checks.has_object_path(candidate.path):
+                continue
+            key = candidate.to_url()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            path_targets.append(candidate)
+            if len(path_targets) >= 3:
+                break
+        if len(path_targets) >= 3:
+            break
+
+    for candidate in path_targets:
+        if budget < 2:
+            break
+        try:
+            baseline = await fetch(candidate.to_url())
+        except BudgetExhausted as exc:
+            errors.append(str(exc))
+            break
+        except AuroraError as exc:
+            errors.append(f"{candidate.to_url()}: {exc}")
+            continue
+        if baseline.status_code != 200:
+            continue
+        baseline_body = baseline.body.decode("latin-1", "replace")
+        try:
+            finding = await validate(
+                _ParameterTarget(url=candidate, index=0, name="path", value=""),
+                "object-reference",
+                lambda c=candidate, body=baseline_body: (  # noqa: B023
+                    checks.probe_object_reference_path(fetcher, c, body)
+                ),
+            )
+        except BudgetExhausted:
+            break
+        if finding is not None:
+            findings.append(finding)
 
     try:
         exposed, exposure_errors = await checks.probe_sensitive_paths(fetcher, target)

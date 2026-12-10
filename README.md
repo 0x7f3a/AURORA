@@ -43,6 +43,8 @@ was actually executed, skipped, or not implemented.
 | Session identities: a Netscape cookie jar, never a login | IMPLEMENTED AND TESTED (Linux) |
 | Authorization differential: one URL asked as two identities | IMPLEMENTED AND TESTED (Linux) |
 | Template arithmetic as a server-side template-injection proof | IMPLEMENTED AND TESTED (Linux) |
+| Object-reference probe: the next identifier in a parameter or path (IDOR) | IMPLEMENTED AND TESTED (Linux) |
+| Boolean SQL differential: a tautology next to a contradiction | IMPLEMENTED AND TESTED (Linux) |
 | Form replay: submission with and without the anti-CSRF token (opt-in POST) | IMPLEMENTED AND TESTED (Linux) |
 | Exploit verification, out-of-band callback listener | NOT IMPLEMENTED |
 | Native C component | NOT IMPLEMENTED (Phase 5; responsibility defined in `docs/ARCHITECTURE.md`) |

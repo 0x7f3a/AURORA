@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode
 
+from aurora.assessment.authorization import similarity
 from aurora.assessment.fingerprint import identify as identify_platform
 from aurora.assessment.fingerprint import platform_banner
 from aurora.assessment.models import Evidence, Finding, Severity
@@ -53,12 +54,17 @@ __all__ = [
     "check_security_headers",
     "check_transport",
     "classify_comment",
+    "has_object_path",
     "mask_secrets",
+    "next_identifier",
     "parameter_kind",
+    "probe_object_reference",
+    "probe_object_reference_path",
     "probe_open_redirect",
     "probe_path_traversal",
     "probe_reflection",
     "probe_robots",
+    "probe_sql_boolean_differential",
     "probe_template_injection",
     "probe_sensitive_paths",
     "probe_sql_error",
@@ -418,6 +424,63 @@ _OPEN_REDIRECT_PAYLOAD = "//aurora-7f3a.invalid/"
 #: literal, so one request tells whether the value is treated as template code.
 _TEMPLATE_PAYLOAD = "{{7*7}}${7*7}<%=7*7%>"
 _TEMPLATE_RESULT = "49"
+
+#: Appended to a value to make the query true and then false. The quote closes
+#: a string literal; the two suffixes differ only in the comparison.
+_SQL_TRUE_SUFFIX = "' AND '1'='1"
+_SQL_FALSE_SUFFIX = "' AND '1'='2"
+
+#: Parameter names that conventionally carry an identifier of one record. The
+#: list is deliberately about *objects*, not about every parameter that happens
+#: to hold a number: ``page=2`` is a list offset, and probing the next page would
+#: report a paginated site as broken access control.
+_ID_PARAMETER = re.compile(
+    r"^(?:id|uid|gid|pid|user_?id|account_?id|acct_?id|customer_?id|client_?id|"
+    r"order_?id|invoice_?id|doc(?:ument)?_?id|record_?id|item_?id|profile_?id|"
+    r"member_?id|booking_?id|ticket_?id|message_?id|msg_?id|report_?id|"
+    r"wallet_?id|card_?id|tenant_?id|org_?id|project_?id|user|account|customer|"
+    r"order|invoice|document|record|item|profile|member|booking|ticket|"
+    r"message|report|wallet|tenant|project)$",
+    re.IGNORECASE,
+)
+
+#: A value an increment can be applied to without guessing its meaning.
+_NUMERIC = re.compile(r"^[0-9]{1,9}$")
+
+#: Bodies that say the object is absent. A neighbouring identifier that lands on
+#: one of these is the healthy case: the endpoint refused it.
+_ABSENT_MARKERS: tuple[str, ...] = (
+    "not found",
+    "no such",
+    "does not exist",
+    "doesn't exist",
+    "access denied",
+    "unauthorized",
+    "forbidden",
+    "not authorized",
+    "permission denied",
+)
+
+
+def next_identifier(value: str) -> str | None:
+    """The identifier after *value*, or ``None`` when it cannot be counted.
+
+    Only decimal integers are stepped: a UUID or a slug says nothing about how
+    to address the record that follows it, and guessing would be a shot in the
+    dark that no report could explain.
+    """
+
+    if not _NUMERIC.match(value.strip()):
+        return None
+    number = int(value.strip())
+    return str(number + 1) if number < 2_000_000_000 else None
+
+
+def has_object_path(path: str) -> bool:
+    """Whether a URL path addresses a record by number (``/users/12``)."""
+
+    segments = [segment for segment in path.split("/") if segment]
+    return bool(segments) and bool(_NUMERIC.match(segments[-1]))
 
 
 def _record(label: str, result: FetchResult, observed: str = "") -> Evidence:
@@ -1211,6 +1274,197 @@ async def probe_sql_error(
     return None
 
 
+async def probe_sql_boolean_differential(
+    fetcher: HttpFetcher,
+    url: NormalizedURL,
+    index: int,
+    name: str,
+    baseline_body: str,
+) -> Finding | None:
+    """Ask for the value with a tautology and then with a contradiction.
+
+    A parameter that is pasted into a query returns the ordinary result for
+    ``value' AND '1'='1`` and something else for ``value' AND '1'='2``, because
+    the two differ only in the query's logic. A parameter that is searched for
+    as text returns the same "no match" page for both, since neither string
+    matches a record. That difference is what this pair measures.
+
+    Two requests, no database error needed. The finding stays ``POTENTIAL``:
+    the run showed the query's logic changing, not what it returned.
+    """
+
+    pairs = parse_qsl(url.query, keep_blank_values=True)
+    original = pairs[index][1]
+    if not original.strip():
+        return None
+
+    true_url = with_parameter(url, index, original + _SQL_TRUE_SUFFIX)
+    false_url = with_parameter(url, index, original + _SQL_FALSE_SUFFIX)
+    tautology = await fetcher.fetch(true_url.to_url())
+    contradiction = await fetcher.fetch(false_url.to_url())
+
+    if tautology.status_code != contradiction.status_code:
+        return None
+    if len(tautology.body.strip()) < 40 or len(contradiction.body.strip()) < 40:
+        return None
+    same_as_baseline = similarity(baseline_body, tautology.body)
+    differs_from_baseline = similarity(baseline_body, contradiction.body)
+    pair_differs = similarity(tautology.body, contradiction.body)
+    if same_as_baseline < 0.90 or differs_from_baseline >= 0.90 or pair_differs >= 0.90:
+        return None
+
+    return _finding(
+        "sqli.boolean-differential",
+        f"Parameter '{name}' changes the logic of a query",
+        Severity.HIGH,
+        true_url.to_url(),
+        "A trailing quote with a tautology returned the same result as the plain "
+        "value, and the same value with a contradiction returned a different page. "
+        "The two requests differ only in query logic, so the value reaches the "
+        "database as SQL rather than as data. No data was read beyond the pages "
+        "the application already renders.",
+        f"GET {true_url.to_url()} → {same_as_baseline:.0%} similar to the "
+        f"baseline; GET {false_url.to_url()} → {differs_from_baseline:.0%} "
+        f"similar ({pair_differs:.0%} between the pair).",
+        "Use parameterised queries (prepared statements) for every value that "
+        "reaches the database, and stop building query text from input.",
+        confidence="medium",
+        verification="POTENTIAL",
+        records=(
+            _record(
+                "probe",
+                tautology,
+                f"tautology: {same_as_baseline:.0%} similar to the baseline",
+            ),
+            _record(
+                "probe",
+                contradiction,
+                f"contradiction: {differs_from_baseline:.0%} similar to the baseline",
+            ),
+        ),
+    )
+
+
+def _object_reference_finding(
+    *,
+    name: str,
+    original: str,
+    neighbour: str,
+    probe_url: NormalizedURL,
+    response: FetchResult,
+    baseline_body: str,
+) -> Finding | None:
+    """Decide whether a neighbouring identifier returned a different record.
+
+    Three outcomes are not a finding: the neighbouring identifier was refused or
+    absent, the endpoint answered with the same document (the identifier is
+    ignored), and the answer was an error page that does not say "not found".
+    The last one is the reason the content-type and the length are checked before
+    the similarity: a stack trace for ``id=2`` is not a second record.
+    """
+
+    if response.status_code != 200:
+        return None
+    body = response.body.decode("latin-1", "replace")
+    if len(body.strip()) < 40:
+        return None
+    lowered = body.lower()
+    baseline_lowered = baseline_body.lower()
+    if any(
+        marker in lowered and marker not in baseline_lowered
+        for marker in _ABSENT_MARKERS
+    ):
+        return None
+    score = similarity(baseline_body, body)
+    if score >= 0.995 or score < 0.10:
+        return None
+    return _finding(
+        "idor.object-reference",
+        f"Object identifier '{name}' is enumerable and returns another record",
+        Severity.MEDIUM,
+        probe_url.to_url(),
+        f"The identifier was stepped from {original} to {neighbour} and the "
+        "endpoint answered with a different document instead of refusing it. "
+        "Records are addressed by a plain number, so a client chooses which one "
+        "it asks for.",
+        f"GET {probe_url.to_url()} → 200, {len(body)} characters, "
+        f"{score:.0%} similar to the response for identifier {original}; the "
+        "document was not quoted here.",
+        "Authorize every object against the requesting session, and prefer "
+        "unguessable identifiers (random UUIDs) over sequential numbers so an "
+        "identifier cannot be reached by counting.",
+        confidence="medium",
+        verification="POTENTIAL",
+        impact=(
+            "Adjacent identifiers returned different records to a client with no "
+            "session. That is an IDOR only if those records belong to another "
+            "user and are meant to be private: this run did not sign in, could "
+            "not tell whose record was returned, and did not read it further."
+        ),
+        records=(_record("probe", response, "a neighbouring identifier returned a different document"),),
+    )
+
+
+async def probe_object_reference(
+    fetcher: HttpFetcher,
+    url: NormalizedURL,
+    index: int,
+    name: str,
+    baseline_body: str,
+) -> Finding | None:
+    """Ask for the record after the one the URL names, and compare."""
+
+    pairs = parse_qsl(url.query, keep_blank_values=True)
+    original = pairs[index][1]
+    neighbour = next_identifier(original)
+    if neighbour is None:
+        return None
+    probe_url = with_parameter(url, index, neighbour)
+    response = await fetcher.fetch(probe_url.to_url())
+    return _object_reference_finding(
+        name=name,
+        original=original,
+        neighbour=neighbour,
+        probe_url=probe_url,
+        response=response,
+        baseline_body=baseline_body,
+    )
+
+
+async def probe_object_reference_path(
+    fetcher: HttpFetcher,
+    url: NormalizedURL,
+    baseline_body: str,
+) -> Finding | None:
+    """Step the numeric record in the path: ``/users/12`` becomes ``/users/13``."""
+
+    segments = url.path.split("/")
+    for position in range(len(segments) - 1, -1, -1):
+        if not _NUMERIC.match(segments[position]):
+            continue
+        neighbour = next_identifier(segments[position])
+        if neighbour is None:
+            return None
+        stepped = list(segments)
+        stepped[position] = neighbour
+        probe_url = NormalizedURL(
+            scheme=url.scheme,
+            host=url.host,
+            port=url.port,
+            path="/".join(stepped),
+        )
+        response = await fetcher.fetch(probe_url.to_url())
+        return _object_reference_finding(
+            name=f"path segment {position}",
+            original=segments[position],
+            neighbour=neighbour,
+            probe_url=probe_url,
+            response=response,
+            baseline_body=baseline_body,
+        )
+    return None
+
+
 def _probe_url(target: NormalizedURL, path: str) -> NormalizedURL:
     """Resolve *path* under the target's directory, not the domain root.
 
@@ -1314,10 +1568,12 @@ async def probe_robots(
 def parameter_kind(name: str, value: str = "") -> str:
     """Classify a parameter so only the probes that fit it are sent.
 
-    ``redirect`` and ``path`` are claimed by name first, because a parameter
-    called ``next`` or ``file`` is far more likely to be used as one than a
-    parameter called ``q``. A generic parameter whose value already looks like a
-    path is treated as one, since ``?template=./views/home`` names a file too.
+    ``redirect``, ``path`` and ``identifier`` are claimed by name first, because
+    a parameter called ``next``, ``file`` or ``invoice_id`` is far more likely to
+    be used as one than a parameter called ``q``. A generic parameter whose
+    value already looks like a path is treated as one, since
+    ``?template=./views/home`` names a file too. An identifier also needs a
+    value that can be stepped: ``?id=abc`` is not countable and stays generic.
     """
 
     lowered = name.strip().lower()
@@ -1325,6 +1581,8 @@ def parameter_kind(name: str, value: str = "") -> str:
         return "redirect"
     if _PATH_PARAMETER.search(lowered):
         return "path"
+    if _ID_PARAMETER.match(lowered) and next_identifier(value) is not None:
+        return "identifier"
     if value.startswith(("/", "./", "../", "~/")) or "\\" in value:
         return "path"
     if "/" in value and len(value) < 200:

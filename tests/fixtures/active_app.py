@@ -10,6 +10,7 @@ sent and received over a socket.
 from __future__ import annotations
 
 import threading
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -21,6 +22,9 @@ _INDEX = """<!doctype html>
 <body>
 <p><a href="/account">account</a></p>
 <p><a href="/greet?name=hello">greet</a></p>
+<p><a href="/invoice?id=1">invoice</a></p>
+<p><a href="/basket/1">basket</a></p>
+<p><a href="/search?q=apple">search</a></p>
 <form action="/feedback" method="post">
   <input type="hidden" name="csrf_token" value="lab-token-7f3a">
   <input type="text" name="message">
@@ -59,6 +63,72 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send(401, b"sign in required", content_type="text/plain")
+        elif parsed.path == "/invoice":
+            # Records addressed by a counter, with no session and no owner check.
+            records = {
+                "1": ("Invoice 1", "alice", "12.00"),
+                "2": ("Invoice 2", "bob", "40.00"),
+            }
+            record = records.get(query.get("id", [""])[0])
+            if record is None:
+                self._send(404, b"invoice not found")
+            else:
+                title, owner, amount = record
+                self._send(
+                    200,
+                    f"<html><body><h1>{title}</h1>"
+                    f"<p>owner: {owner}</p><p>amount: {amount}</p>"
+                    "<p>status: open</p></body></html>",
+                    content_type="text/html; charset=utf-8",
+                )
+        elif parsed.path.startswith("/basket/"):
+            ident = parsed.path.rsplit("/", 1)[-1]
+            if ident == "1":
+                self._send(
+                    200,
+                    "<html><body><h1>Basket 1</h1><p>item: apple juice</p>"
+                    "<p>item: banana juice</p></body></html>",
+                    content_type="text/html; charset=utf-8",
+                )
+            elif ident == "2":
+                self._send(
+                    200,
+                    "<html><body><h1>Basket 2</h1><p>item: carrot juice</p>"
+                    "<p>item: fruit press</p></body></html>",
+                    content_type="text/html; charset=utf-8",
+                )
+            else:
+                self._send(404, b"basket not found")
+        elif parsed.path == "/search":
+            # Stand-in for a value pasted into a query: the quote closes the
+            # string literal, so a tautology returns the ordinary result and a
+            # contradiction returns none. No database error is printed.
+            value = query.get("q", [""])[0]
+            term = value
+            strength = "results"
+            if "'" in value:
+                term, _, suffix = value.partition("'")
+                suffix = suffix.strip().upper()
+                if suffix in ("AND '1'='1", "OR '1'='1", "AND 1=1", "OR 1=1"):
+                    strength = "results"
+                else:
+                    strength = "none"
+            if strength == "none":
+                self._send(
+                    200,
+                    "<html><body><h1>Search</h1><p>No results.</p>"
+                    "<p>Check the term and try again.</p></body></html>",
+                    content_type="text/html; charset=utf-8",
+                )
+            else:
+                self._send(
+                    200,
+                    f"<html><body><h1>Search</h1>"
+                    f"<p>Results for {html_escape(term)}: 3 items found.</p>"
+                    "<p>Apple Juice (1000ml), Banana Juice (1000ml), "
+                    "Carrot Juice (1000ml)</p></body></html>",
+                    content_type="text/html; charset=utf-8",
+                )
         elif parsed.path == "/greet":
             value = query.get("name", [""])[0]
             # Stand-in for a template engine that evaluates its own syntax.

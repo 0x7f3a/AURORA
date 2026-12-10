@@ -5,7 +5,13 @@ from __future__ import annotations
 import asyncio
 
 from aurora.assessment.authorization import compare_identities, similarity
-from aurora.assessment.checks import probe_template_injection
+from aurora.assessment.checks import (
+    parameter_kind,
+    probe_object_reference,
+    probe_object_reference_path,
+    probe_sql_boolean_differential,
+    probe_template_injection,
+)
 from aurora.assessment.forms import replay
 from aurora.discovery.crawler import Page
 from aurora.discovery.html import parse_html
@@ -163,3 +169,159 @@ def test_the_form_replay_removes_the_token_and_reports_acceptance():
     assert b"csrf_token=t" in (fetcher.requests[0][2] or b"")
     assert b"csrf_token" not in (fetcher.requests[1][2] or b"")
     assert b"aurora-marker" in (fetcher.requests[1][2] or b"")
+
+
+class Bodies:
+    """Answers by URL, so a probe can be checked request by request."""
+
+    def __init__(self, answers: dict[str, tuple[int, bytes]]) -> None:
+        self.answers = answers
+        self.requested: list[str] = []
+
+    async def fetch(self, url, *, method="GET", body=None, content_type=""):  # noqa: ANN001, ANN201
+        self.requested.append(url)
+        status, payload = self.answers[url]
+        return result(url, status, payload)
+
+
+_INVOICE_ONE = b"<html><body><h1>Invoice 1</h1><p>owner: alice</p></body></html>"
+_INVOICE_TWO = b"<html><body><h1>Invoice 2</h1><p>owner: bob</p></body></html>"
+
+
+def test_stepping_an_object_identifier_reports_the_neighbour():
+    fetcher = Bodies(
+        {
+            "https://lab.test/invoice?id=2": (200, _INVOICE_TWO),
+        }
+    )
+    finding = run(
+        probe_object_reference(
+            fetcher,
+            normalize_url("https://lab.test/invoice?id=1"),
+            0,
+            "id",
+            _INVOICE_ONE.decode(),
+        )
+    )
+
+    assert finding is not None
+    assert finding.check_id == "idor.object-reference"
+    assert finding.verification == "POTENTIAL"
+    assert finding.severity.value == "medium"
+    # The record itself is never quoted in the report.
+    assert "bob" not in finding.evidence
+    assert "alice" not in finding.evidence
+    assert finding.records
+
+
+def test_a_neighbour_that_is_refused_is_not_a_finding():
+    fetcher = Bodies({"https://lab.test/invoice?id=2": (404, b"invoice not found")})
+    assert (
+        run(
+            probe_object_reference(
+                fetcher,
+                normalize_url("https://lab.test/invoice?id=1"),
+                0,
+                "id",
+                _INVOICE_ONE.decode(),
+            )
+        )
+        is None
+    )
+
+
+def test_an_identifier_the_page_ignores_is_not_a_finding():
+    fetcher = Bodies({"https://lab.test/invoice?id=2": (200, _INVOICE_ONE)})
+    assert (
+        run(
+            probe_object_reference(
+                fetcher,
+                normalize_url("https://lab.test/invoice?id=1"),
+                0,
+                "id",
+                _INVOICE_ONE.decode(),
+            )
+        )
+        is None
+    )
+
+
+def test_the_record_after_the_one_in_the_path_is_stepped():
+    fetcher = Bodies({"https://lab.test/basket/2": (200, _INVOICE_TWO)})
+    finding = run(
+        probe_object_reference_path(
+            fetcher, normalize_url("https://lab.test/basket/1"), _INVOICE_ONE.decode()
+        )
+    )
+    assert finding is not None
+    assert fetcher.requested == ["https://lab.test/basket/2"]
+
+
+def test_a_path_without_a_number_is_not_stepped():
+    fetcher = Bodies({})
+    assert (
+        run(probe_object_reference_path(fetcher, normalize_url("https://lab.test/basket"), ""))
+        is None
+    )
+    assert fetcher.requested == []
+
+
+def test_a_tautology_that_matches_the_baseline_is_a_sql_finding():
+    baseline = (
+        "<html><body><h1>Search</h1><p>Results for apple: 3 items found.</p>"
+        "<p>Apple Juice, Banana Juice, Carrot Juice</p></body></html>"
+    )
+    no_results = (
+        "<html><body><h1>Search</h1><p>No results.</p>"
+        "<p>Check the term and try again.</p></body></html>"
+    )
+    fetcher = Bodies(
+        {
+            "https://lab.test/search?q=apple%27+AND+%271%27%3D%271": (200, baseline.encode()),
+            "https://lab.test/search?q=apple%27+AND+%271%27%3D%272": (200, no_results.encode()),
+        }
+    )
+    finding = run(
+        probe_sql_boolean_differential(
+            fetcher, normalize_url("https://lab.test/search?q=apple"), 0, "q", baseline
+        )
+    )
+
+    assert finding is not None
+    assert finding.check_id == "sqli.boolean-differential"
+    assert finding.verification == "POTENTIAL"
+    assert len(finding.records) == 2
+
+
+def test_two_identical_answers_are_not_a_sql_finding():
+    baseline = (
+        "<html><body><h1>Search</h1><p>Results for apple: 3 items found.</p>"
+        "<p>Apple Juice, Banana Juice, Carrot Juice</p></body></html>"
+    )
+    no_results = (
+        "<html><body><h1>Search</h1><p>No results.</p>"
+        "<p>Check the term and try again.</p></body></html>"
+    )
+    fetcher = Bodies(
+        {
+            "https://lab.test/search?q=apple%27+AND+%271%27%3D%271": (200, no_results.encode()),
+            "https://lab.test/search?q=apple%27+AND+%271%27%3D%272": (200, no_results.encode()),
+        }
+    )
+    assert (
+        run(
+            probe_sql_boolean_differential(
+                fetcher, normalize_url("https://lab.test/search?q=apple"), 0, "q", baseline
+            )
+        )
+        is None
+    )
+
+
+def test_an_object_parameter_is_classified_as_an_identifier():
+    assert parameter_kind("id", "1") == "identifier"
+    assert parameter_kind("invoice_id", "42") == "identifier"
+    # A list offset is not a record reference.
+    assert parameter_kind("offset", "2") == "generic"
+    # An identifier that cannot be counted is probed as an ordinary parameter.
+    assert parameter_kind("id", "abc") == "generic"

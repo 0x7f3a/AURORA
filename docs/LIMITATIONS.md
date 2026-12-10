@@ -76,6 +76,22 @@ unexecuted.
   `49` appears where the baseline did not have it. Parameters are classified
   by name and value first, so the request budget is not spent on probes that
   cannot apply.
+- SQL logic differential: when the single quote produced no database error,
+  the value is asked again as `value' AND '1'='1` and `value' AND '1'='2`. A
+  parameter pasted into a query answers the first with the ordinary result and
+  the second with something else; a parameter searched as text answers both
+  with the same "no match" page. Two requests, `sqli.boolean-differential`,
+  `POTENTIAL` because the run showed the logic changing, not what it returned.
+- Object references (IDOR): a parameter named like a record (`id`, `user_id`,
+  `invoice`, ...) whose value is a decimal number is stepped to the next number
+  and compared with the baseline. A path whose last segment is a number
+  (`/users/12`) is stepped the same way. A neighbour that is refused, that
+  returns the same document, or that returns an error page is not a finding.
+  What the finding states is that adjacent identifiers returned different
+  records to a client with no session; whether those records belong to another
+  user was not established, so it stays `POTENTIAL` with `confidence: medium`
+  and the record contents are never quoted. At most three path targets are
+  stepped per run.
 - Session identities: a Netscape `cookies.txt` jar is parsed directly (not
   through `http.cookiejar`, whose browser policy silently drops IP-literal
   hosts), and cookies are matched per URL by domain, subdomain flag, path
@@ -138,7 +154,7 @@ unexecuted.
 - CLI: `aurora`, `aurora version`, `aurora init`, `aurora scope check`,
   `aurora scope add`, `aurora scan` (prompts for a target, gates on scope,
   crawls, runs the checks, writes the report).
-- 463 automated tests on Linux.
+- 471 automated tests on Linux.
 
 ## 3. Not implemented
 
@@ -158,6 +174,11 @@ unexecuted.
   cross-origin action and a file upload are skipped. Bulk edits, deletion and
   multi-step business logic are out of reach. A replay leaves the marker in
   whatever the form writes, and the run does not remove it.
+- **IDOR coverage.** Only a decimal identifier that is named like a record and
+  that a link already led to is stepped. A UUID, a hashed identifier, an
+  identifier in a request body, or a record reachable only through an API the
+  crawl did not link to is not tested. Two accounts comparing the same object
+  is the `access-control.differential` check, not this one.
 - **Discovery depth.** Links and iframe sources on the starting origin only, at
   the page cap; no sitemap and no directory wordlist, and `robots.txt` entries
   are reported rather than crawled. Script files are read but never executed, so
